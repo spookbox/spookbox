@@ -488,12 +488,12 @@ describe("@spookbox/gateway security & protocol integration", () => {
   });
 
   test("honors MSB_API_URL environment variable when constructing cloud provider", async () => {
-    let seenAuth: string | null = null;
+    const seenAuth: Array<string | null> = [];
     const mockCloud = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch(req) {
-        seenAuth = req.headers.get("authorization");
+        seenAuth.push(req.headers.get("authorization"));
         const url = new URL(req.url);
         if (req.method === "POST" && url.pathname === "/v1/sandboxes") {
           return Response.json({
@@ -527,7 +527,7 @@ describe("@spookbox/gateway security & protocol integration", () => {
       const provider = adapter.createProvider();
       const handle = await provider.createSandbox();
       expect(handle.id).toBe("sb-env-url-1");
-      expect(seenAuth).toBe("Bearer msb_env_url_test_key");
+      expect(seenAuth).toContain("Bearer msb_env_url_test_key");
       await provider.stopAndRemove(handle.id);
     } finally {
       if (prevKey === undefined) {

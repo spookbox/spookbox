@@ -60,6 +60,36 @@ describe("@spookbox/gateway security & protocol integration", () => {
     expect(() => adapter.createProvider()).toThrow(/refusing to fall back/i);
   });
 
+  test("brackets IPv6 ::1 literals in Host/Origin allowlists and advertised URLs", async () => {
+    const gw = startGatewayServer({
+      adapter: new DockerHostingAdapter({
+        mode: "local",
+        hostname: "::1",
+        port: 0,
+      }),
+      logger: new AuditLogger(() => {}),
+    });
+    try {
+      expect(gw.baseUrl).toBe(`http://[::1]:${gw.port}`);
+      expect(gw.wsBaseUrl).toBe(`ws://[::1]:${gw.port}`);
+      const res = await fetch(`${gw.baseUrl}/api/v1/health`);
+      expect(res.status).toBe(200);
+
+      const token = gw.issueBootstrapToken("ipv6-user");
+      const authRes = await fetch(`${gw.baseUrl}/api/v1/auth/exchange`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: gw.baseUrl,
+        },
+        body: JSON.stringify({ token }),
+      });
+      expect(authRes.status).toBe(200);
+    } finally {
+      await gw.stop();
+    }
+  });
+
   test("retains sandbox ownership on transient delete failure so retry succeeds", async () => {
     let deleteAttempts = 0;
     const flakyProvider = {

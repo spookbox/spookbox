@@ -87,8 +87,6 @@ export function App() {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const clientRef = useRef<BinaryPtyClient | null>(null);
-  const csrfTokenRef = useRef<string | null>(null);
-  const sandboxIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     const onViolation = () => {
@@ -107,21 +105,18 @@ export function App() {
     let cancelled = false;
     let surface: TerminalSurface | null = null;
     let ptyClient: BinaryPtyClient | null = null;
+    let effectSandboxId: string | null = null;
+    let effectCsrfToken: string | null = null;
 
-    const cleanupSession = async () => {
-      const sbId = sandboxIdRef.current;
-      const csrf = csrfTokenRef.current;
-      sandboxIdRef.current = null;
-      if (sbId && csrf) {
-        try {
-          await fetch(`/api/v1/sessions/${encodeURIComponent(sbId)}`, {
-            method: "DELETE",
-            credentials: "same-origin",
-            headers: { "X-Spookbox-CSRF": csrf },
-          });
-        } catch {
-          // Best-effort cleanup on unmount/engine swap.
-        }
+    const deleteSandbox = async (sbId: string, csrf: string) => {
+      try {
+        await fetch(`/api/v1/sessions/${encodeURIComponent(sbId)}`, {
+          method: "DELETE",
+          credentials: "same-origin",
+          headers: { "X-Spookbox-CSRF": csrf },
+        });
+      } catch {
+        // Best-effort cleanup on unmount/engine swap.
       }
     };
 
@@ -135,7 +130,7 @@ export function App() {
         // 1. Exchange one-time #token once (shared across StrictMode remounts) or recover from cookie on reload.
         const csrfToken = await ensureCsrfToken();
         if (cancelled) return;
-        csrfTokenRef.current = csrfToken;
+        effectCsrfToken = csrfToken;
 
         // 2. Mount selected terminal engine behind TerminalSurface.
         container.innerHTML = "";
@@ -160,7 +155,7 @@ export function App() {
           credentials: "same-origin",
           headers: {
             "Content-Type": "application/json",
-            "X-Spookbox-CSRF": csrfTokenRef.current,
+            "X-Spookbox-CSRF": csrfToken,
           },
           body: JSON.stringify({
             cols: initialDims.cols,
@@ -176,13 +171,12 @@ export function App() {
           bootMs: number;
         };
         if (cancelled) {
-          sandboxIdRef.current = created.sandboxId;
-          await cleanupSession();
+          await deleteSandbox(created.sandboxId, csrfToken);
           surface.dispose();
           return;
         }
 
-        sandboxIdRef.current = created.sandboxId;
+        effectSandboxId = created.sandboxId;
         setProvider(created.provider);
         setBootMs(created.bootMs);
 
@@ -241,10 +235,17 @@ export function App() {
 
     return () => {
       cancelled = true;
-      clientRef.current = null;
+      if (clientRef.current === ptyClient) {
+        clientRef.current = null;
+      }
       ptyClient?.close();
       surface?.dispose();
-      void cleanupSession();
+      const sbId = effectSandboxId;
+      const csrf = effectCsrfToken;
+      effectSandboxId = null;
+      if (sbId && csrf) {
+        void deleteSandbox(sbId, csrf);
+      }
     };
   }, [engine]);
 

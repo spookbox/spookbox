@@ -136,6 +136,12 @@ function resolveConfinedAssetPath(
   }
 }
 
+function formatHostPort(host: string, port: number): string {
+  const bracketed =
+    host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `${bracketed}:${port}`;
+}
+
 export function startGatewayServer(
   options: StartGatewayOptions,
 ): GatewayServerHandle {
@@ -153,12 +159,19 @@ export function startGatewayServer(
 
   let boundPort = adapter.port;
   const publicHostForAllowlist = (): Set<string> => {
-    if (adapter.allowedHosts) return new Set(adapter.allowedHosts);
-    const hosts = new Set<string>([`${adapter.hostname}:${boundPort}`]);
-    if (adapter.hostname === "127.0.0.1") {
+    if (adapter.allowedHosts) {
+      return new Set(
+        [...adapter.allowedHosts].map((h) => h.trim().toLowerCase()),
+      );
+    }
+    const hosts = new Set<string>([
+      formatHostPort(adapter.hostname, boundPort).toLowerCase(),
+    ]);
+    if (adapter.hostname === "127.0.0.1" || adapter.hostname === "::1") {
       hosts.add(`localhost:${boundPort}`);
-    } else if (adapter.hostname === "0.0.0.0") {
+    } else if (adapter.hostname === "0.0.0.0" || adapter.hostname === "::") {
       hosts.add(`127.0.0.1:${boundPort}`);
+      hosts.add(`[::1]:${boundPort}`);
       hosts.add(`localhost:${boundPort}`);
     }
     return hosts;
@@ -639,9 +652,14 @@ export function startGatewayServer(
   const scheme = adapter.secureCookies ? "https" : "http";
   const wsScheme = adapter.secureCookies ? "wss" : "ws";
   const hostDisplay =
-    adapter.hostname === "0.0.0.0" ? "127.0.0.1" : adapter.hostname;
-  const baseUrl = `${scheme}://${hostDisplay}:${boundPort}`;
-  const wsBaseUrl = `${wsScheme}://${hostDisplay}:${boundPort}`;
+    adapter.hostname === "0.0.0.0"
+      ? "127.0.0.1"
+      : adapter.hostname === "::"
+        ? "::1"
+        : adapter.hostname;
+  const hostPort = formatHostPort(hostDisplay, boundPort);
+  const baseUrl = `${scheme}://${hostPort}`;
+  const wsBaseUrl = `${wsScheme}://${hostPort}`;
 
   logger.info("gateway.started", {
     adapter: adapter.name,

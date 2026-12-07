@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { POSIX_SIGNAL_NUMBERS, type PosixSignal } from "@spookbox/protocol";
 import type {
   PtyOpenOptions,
@@ -7,9 +8,9 @@ import type {
   SandboxProvider,
 } from "./types.ts";
 
-const DEFAULT_MAX_QUEUED_BYTES = 1024 * 1024; // 1 MiB hard ceiling (aligned with EXEC_IO_SPEC)
-const DEFAULT_HIGH_WATER_BYTES = 512 * 1024;
-const DEFAULT_LOW_WATER_BYTES = 128 * 1024;
+const DEFAULT_MAX_QUEUED_BYTES = 1024 * 1024; // 1 MiB ceiling (aligned with EXEC_IO_SPEC)
+const DEFAULT_HIGH_WATER_BYTES = 256 * 1024;
+const DEFAULT_LOW_WATER_BYTES = 64 * 1024;
 
 interface BoundedQueueCallbacks {
   onPause?: () => void;
@@ -61,7 +62,9 @@ class BoundedChunkQueue {
 
     const remaining = this.maxQueuedBytes - this.queued;
     if (remaining <= 0) {
-      this.ensurePaused();
+      // Re-signal pause in case a new foreground PGID started producing bytes.
+      this.paused = true;
+      this.callbacks.onPause?.();
       return;
     }
 
@@ -72,7 +75,8 @@ class BoundedChunkQueue {
     this.queued += sliceLen;
 
     if (this.queued >= this.highWaterBytes) {
-      this.ensurePaused();
+      this.paused = true;
+      this.callbacks.onPause?.();
     }
   }
 
@@ -107,12 +111,6 @@ class BoundedChunkQueue {
     });
   }
 
-  private ensurePaused(): void {
-    if (this.paused) return;
-    this.paused = true;
-    this.callbacks.onPause?.();
-  }
-
   private ensureResumed(): void {
     if (!this.paused) return;
     this.paused = false;
@@ -120,15 +118,33 @@ class BoundedChunkQueue {
   }
 }
 
-function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+/**
+ * Reads the PTY's controlling foreground process group ID (`tpgid`) from
+ * Linux `/proc/<pid>/stat` (field 8), enabling pause/resume of interactive
+ * bash foreground jobs whose PGID differs from the shell leader's PID.
+ */
+function readForegroundPgid(shellPid: number): number | null {
   try {
-    // Bun PTY children lead their own session/process group; signal the whole pipeline.
-    process.kill(-pid, signal);
+    const stat = readFileSync(`/proc/${shellPid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen === -1) return null;
+    const fields = stat.slice(closeParen + 2).split(" ");
+    // fields[0]=state(3), [1]=ppid(4), [2]=pgrp(5), [3]=session(6), [4]=tty_nr(7), [5]=tpgid(8)
+    const tpgid = Number.parseInt(fields[5] ?? "", 10);
+    return Number.isInteger(tpgid) && tpgid > 0 ? tpgid : null;
+  } catch {
+    return null;
+  }
+}
+
+function signalProcessGroup(pgid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pgid, signal);
   } catch {
     try {
-      process.kill(pid, signal);
+      process.kill(pgid, signal);
     } catch {
-      // Process already exited.
+      // Process group already exited.
     }
   }
 }
@@ -142,8 +158,8 @@ export interface LocalPtyProviderOptions {
 
 /**
  * Deterministic local Linux/macOS PTY provider backed by Bun's native PTY support.
- * Bounds queued output memory and propagates backpressure to the child process group
- * via SIGSTOP/SIGCONT when consumers pause reading.
+ * Bounds queued output memory and propagates SIGSTOP/SIGCONT to both the PTY
+ * foreground job process group (`tpgid`) and the shell leader when reads stall.
  */
 export class LocalPtyProvider implements SandboxProvider {
   readonly kind = "local-pty";
@@ -181,28 +197,53 @@ export class LocalPtyProvider implements SandboxProvider {
 
     const command = options.command ?? this.defaultShell;
     const args = options.args ?? [];
-    const highWater = Math.max(1024, Math.floor(this.maxQueuedBytes / 2));
-    const lowWater = Math.max(512, Math.floor(this.maxQueuedBytes / 8));
+    const highWater = Math.max(
+      1024,
+      Math.min(DEFAULT_HIGH_WATER_BYTES, Math.floor(this.maxQueuedBytes / 4)),
+    );
+    const lowWater = Math.max(512, Math.floor(highWater / 4));
     let childPid: number | null = null;
+    const pausedPgids = new Set<number>();
     let cols = options.cols;
     let rows = options.rows;
     let closed = false;
+
+    const pauseUpstream = () => {
+      if (closed || childPid === null) return;
+      const targets = new Set<number>([childPid]);
+      const fgPgid = readForegroundPgid(childPid);
+      if (fgPgid !== null) {
+        targets.add(fgPgid);
+      }
+      for (const pgid of targets) {
+        if (!pausedPgids.has(pgid)) {
+          pausedPgids.add(pgid);
+          signalProcessGroup(pgid, "SIGSTOP");
+        }
+      }
+    };
+
+    const resumeUpstream = () => {
+      if (childPid !== null) {
+        const fgPgid = readForegroundPgid(childPid);
+        if (fgPgid !== null) {
+          pausedPgids.add(fgPgid);
+        }
+        pausedPgids.add(childPid);
+      }
+      for (const pgid of pausedPgids) {
+        signalProcessGroup(pgid, "SIGCONT");
+      }
+      pausedPgids.clear();
+    };
 
     const queue = new BoundedChunkQueue(
       this.maxQueuedBytes,
       highWater,
       lowWater,
       {
-        onPause: () => {
-          if (!closed && childPid !== null) {
-            signalProcessGroup(childPid, "SIGSTOP");
-          }
-        },
-        onResume: () => {
-          if (childPid !== null) {
-            signalProcessGroup(childPid, "SIGCONT");
-          }
-        },
+        onPause: pauseUpstream,
+        onResume: resumeUpstream,
       },
     );
 
@@ -229,7 +270,7 @@ export class LocalPtyProvider implements SandboxProvider {
     });
     childPid = proc.pid;
     if (queue.isPaused) {
-      signalProcessGroup(childPid, "SIGSTOP");
+      pauseUpstream();
     }
 
     const exited = proc.exited.then((code) => {
@@ -259,9 +300,8 @@ export class LocalPtyProvider implements SandboxProvider {
       },
       async signal(sig: PosixSignal): Promise<void> {
         if (closed) return;
-        if (queue.isPaused && childPid !== null) {
-          // Resume a stopped process group so SIGINT/SIGTERM is delivered promptly.
-          signalProcessGroup(childPid, "SIGCONT");
+        if (pausedPgids.size > 0 || queue.isPaused) {
+          resumeUpstream();
         }
         if (sig === "SIGINT" && proc.terminal) {
           proc.terminal.write(new Uint8Array([0x03]));
@@ -274,13 +314,17 @@ export class LocalPtyProvider implements SandboxProvider {
         if (closed) return;
         closed = true;
         queue.close();
-        if (childPid !== null) {
-          signalProcessGroup(childPid, "SIGCONT");
-        }
+        resumeUpstream();
         try {
           proc.terminal?.close();
         } catch {
           // Ignore already-closed terminal descriptor.
+        }
+        if (childPid !== null) {
+          const fgPgid = readForegroundPgid(childPid);
+          if (fgPgid !== null && fgPgid !== childPid) {
+            signalProcessGroup(fgPgid, "SIGTERM");
+          }
         }
         try {
           proc.kill("SIGTERM");

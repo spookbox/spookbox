@@ -126,40 +126,40 @@ describe("LocalPtyProvider", () => {
     }
   });
 
-  test("bounds queued bytes and pauses child output via SIGSTOP/SIGCONT when reader stalls", async () => {
+  test("pauses interactive bash foreground job via tpgid without dropping lines when reader stalls", async () => {
     const provider = new LocalPtyProvider({
-      defaultShell: "/bin/sh",
-      maxQueuedBytes: 32 * 1024,
+      defaultShell: "/bin/bash",
+      maxQueuedBytes: 1024 * 1024,
     });
     const sandbox = await provider.createSandbox();
     const pty = await provider.openPty(sandbox.id, {
-      command: "/bin/sh",
+      command: "/bin/bash",
+      args: ["-i"],
       cols: 80,
       rows: 24,
     });
 
     try {
-      // Flood continuously while intentionally NOT reading for 150ms.
+      // Run a foreground job (distinct PGID from interactive bash) producing ~440 KiB while reader stalls.
       await pty.writeStdin(
         encoder.encode(
-          "yes 0123456789abcdef | head -n 50000; printf 'BOUND_%s\\n' OK\n",
+          "seq -f 'LINE_%06g_0123456789' 1 20000; printf 'BOUND_%s\\n' OK\n",
         ),
       );
       await new Promise((resolve) => setTimeout(resolve, 150));
 
-      // Drain queued chunks; first batch before resume must remain strictly bounded.
-      let received = 0;
-      let tail = "";
-      const deadline = Date.now() + 10_000;
+      let full = "";
+      const deadline = Date.now() + 15_000;
       while (Date.now() < deadline) {
         const chunk = await pty.read();
         if (chunk === null) break;
-        received += chunk.byteLength;
-        tail = (tail + decoder.decode(chunk, { stream: true })).slice(-256);
-        if (tail.includes("BOUND_OK")) break;
+        full += decoder.decode(chunk, { stream: true });
+        if (full.includes("BOUND_OK")) break;
       }
-      expect(tail).toContain("BOUND_OK");
-      expect(received).toBeGreaterThan(32 * 1024);
+      expect(full).toContain("LINE_000001_0123456789");
+      expect(full).toContain("LINE_010000_0123456789");
+      expect(full).toContain("LINE_020000_0123456789");
+      expect(full).toContain("BOUND_OK");
     } finally {
       await pty.close();
       await provider.stopAndRemove(sandbox.id);

@@ -130,6 +130,22 @@ async function main(): Promise<void> {
       );
 
       await pty.writeStdin(encoder.encode("exit 0\n"));
+      const exitDeadline = Date.now() + 10_000;
+      while (Date.now() < exitDeadline) {
+        const chunk = await Promise.race([
+          pty.read(),
+          new Promise<"timeout">((resolve) =>
+            setTimeout(
+              () => resolve("timeout"),
+              Math.max(10, exitDeadline - Date.now()),
+            ),
+          ),
+        ]);
+        if (chunk === "timeout") {
+          throw new Error("Timed out draining cloud PTY stream to EOF on exit");
+        }
+        if (chunk === null) break;
+      }
       const code = await pty.exited;
       process.stdout.write(`5. Clean exit: PASS (code=${code})\n`);
     } finally {

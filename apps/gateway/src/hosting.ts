@@ -126,6 +126,11 @@ export class DockerHostingAdapter implements HostingAdapter {
         ...(this.cloudImage ? { defaultImage: this.cloudImage } : {}),
       });
     }
+    if (this.mode === "self-hosted") {
+      throw new Error(
+        "Self-hosted KVM multi-tenant microsandbox provider is not implemented in Phase 0; refusing to fall back to unisolated host shells.",
+      );
+    }
     return new LocalPtyProvider();
   }
 

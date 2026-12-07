@@ -66,7 +66,8 @@ Build and smoke-test the hardened non-root Docker image locally:
 ```bash
 docker build -f deploy/docker/Dockerfile -t spookbox-gateway:phase0 .
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
-  -p 127.0.0.1:8787:8787 -e SPOOKBOX_MODE=self-hosted -e SPOOKBOX_HOST=0.0.0.0 \
+  -p 127.0.0.1:8787:8787 -e SPOOKBOX_MODE=cloud -e SPOOKBOX_HOST=0.0.0.0 \
+  -e SPOOKBOX_ALLOWED_HOSTS=127.0.0.1:8787 -e MSB_API_KEY="$MSB_API_KEY" \
   spookbox-gateway:phase0
 ```
 

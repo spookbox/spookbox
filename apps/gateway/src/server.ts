@@ -224,6 +224,21 @@ export function startGatewayServer(
     });
   });
 
+  app.get("/api/v1/auth/session", (c) => {
+    const session = auth.getSessionFromCookieHeader(
+      c.req.header("cookie") ?? null,
+    );
+    if (!session) {
+      return c.json({ error: "UNAUTHORIZED" }, 401);
+    }
+    c.header("Cache-Control", "no-store");
+    return c.json({
+      authenticated: true,
+      subject: session.subject,
+      csrfToken: session.csrfToken,
+    });
+  });
+
   app.post("/api/v1/auth/exchange", async (c) => {
     const origin = c.req.header("origin") ?? null;
     if (origin !== null && !isAllowedOrigin(origin)) {
@@ -253,6 +268,7 @@ export function startGatewayServer(
       "Set-Cookie",
       auth.buildSetCookieHeader(session, adapter.secureCookies),
     );
+    c.header("Cache-Control", "no-store");
     return c.json({
       authenticated: true,
       subject: session.subject,
@@ -358,8 +374,16 @@ export function startGatewayServer(
       return c.json({ error: "FORBIDDEN" }, 403);
     }
 
+    try {
+      await provider.stopAndRemove(sandboxId);
+    } catch (err) {
+      logger.error("sandbox.remove_failed", {
+        sandboxId,
+        reason: err instanceof Error ? err.message : "unknown",
+      });
+      return c.json({ error: "SANDBOX_REMOVE_FAILED" }, 502);
+    }
     ownedSandboxes.delete(sandboxId);
-    await provider.stopAndRemove(sandboxId);
     logger.info("sandbox.removed", { sandboxId });
     return c.json({ removed: true, sandboxId });
   });

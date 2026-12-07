@@ -51,7 +51,91 @@ describe("@spookbox/gateway security & protocol integration", () => {
     ).toThrow(/non-loopback/);
   });
 
-  test("enforces strict ANSSI CSP, single-use token exchange, Origin/CSRF, and IDOR 403 on HTTP & WS", async () => {
+  test("fails closed in self-hosted mode without an explicit isolated provider", () => {
+    const adapter = new DockerHostingAdapter({
+      mode: "self-hosted",
+      hostname: "127.0.0.1",
+      port: 0,
+    });
+    expect(() => adapter.createProvider()).toThrow(/refusing to fall back/i);
+  });
+
+  test("retains sandbox ownership on transient delete failure so retry succeeds", async () => {
+    let deleteAttempts = 0;
+    const flakyProvider = {
+      kind: "mock-cloud",
+      async createSandbox() {
+        return {
+          id: "sb_retry_1",
+          name: "sb_retry_1",
+          provider: "mock-cloud",
+          bootMs: 5,
+        };
+      },
+      async openPty() {
+        throw new Error("unused");
+      },
+      async stopAndRemove() {
+        deleteAttempts += 1;
+        if (deleteAttempts === 1) {
+          throw new Error("transient cloud 503");
+        }
+      },
+    };
+
+    const gw = startGatewayServer({
+      adapter: new DockerHostingAdapter({
+        mode: "local",
+        hostname: "127.0.0.1",
+        port: 0,
+        provider: flakyProvider,
+      }),
+      logger: new AuditLogger(() => {}),
+    });
+
+    try {
+      const token = gw.issueBootstrapToken("retry-user");
+      const { cookie, csrfToken } = await authenticateClient(gw.baseUrl, token);
+
+      const createRes = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Origin: gw.baseUrl,
+          Cookie: cookie,
+          "X-Spookbox-CSRF": csrfToken,
+        },
+      });
+      expect(createRes.status).toBe(201);
+
+      const firstDel = await fetch(`${gw.baseUrl}/api/v1/sessions/sb_retry_1`, {
+        method: "DELETE",
+        headers: {
+          Origin: gw.baseUrl,
+          Cookie: cookie,
+          "X-Spookbox-CSRF": csrfToken,
+        },
+      });
+      expect(firstDel.status).toBe(502);
+
+      const secondDel = await fetch(
+        `${gw.baseUrl}/api/v1/sessions/sb_retry_1`,
+        {
+          method: "DELETE",
+          headers: {
+            Origin: gw.baseUrl,
+            Cookie: cookie,
+            "X-Spookbox-CSRF": csrfToken,
+          },
+        },
+      );
+      expect(secondDel.status).toBe(200);
+      expect(deleteAttempts).toBe(2);
+    } finally {
+      await gw.stop();
+    }
+  });
+
+  test("enforces strict ANSSI CSP, single-use token exchange, cookie session recovery, Origin/CSRF, and IDOR 403 on HTTP & WS", async () => {
     const logs: StructuredLogEntry[] = [];
     const gw = startGatewayServer({
       adapter: new DockerHostingAdapter({
@@ -76,7 +160,10 @@ describe("@spookbox/gateway security & protocol integration", () => {
       expect(healthRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect(healthRes.headers.get("referrer-policy")).toBe("no-referrer");
 
-      // 2. Single-use token exchange (replay returns 401)
+      // 2. Single-use token exchange (replay returns 401) + cookie session recovery (reload)
+      const unauthSession = await fetch(`${gw.baseUrl}/api/v1/auth/session`);
+      expect(unauthSession.status).toBe(401);
+
       const tokenA = gw.issueBootstrapToken("user-a");
       const userA = await authenticateClient(gw.baseUrl, tokenA);
       const replay = await fetch(`${gw.baseUrl}/api/v1/auth/exchange`, {
@@ -85,6 +172,17 @@ describe("@spookbox/gateway security & protocol integration", () => {
         body: JSON.stringify({ token: tokenA }),
       });
       expect(replay.status).toBe(401);
+
+      const recovered = await fetch(`${gw.baseUrl}/api/v1/auth/session`, {
+        headers: { Cookie: userA.cookie },
+      });
+      expect(recovered.status).toBe(200);
+      const recoveredJson = (await recovered.json()) as {
+        authenticated: boolean;
+        csrfToken: string;
+      };
+      expect(recoveredJson.authenticated).toBe(true);
+      expect(recoveredJson.csrfToken).toBe(userA.csrfToken);
 
       // 3. Unauthenticated session creation -> 401; bad origin -> 403
       const unauth = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
@@ -229,12 +327,16 @@ describe("@spookbox/gateway security & protocol integration", () => {
         outputTail: string;
         readyReceived: boolean;
         exitCode: number | null;
+        holdAcks: boolean;
+        unackedWhileHeld: number;
       } = {
         consumedBytes: 0,
         totalOutputBytes: 0,
         outputTail: "",
         readyReceived: false,
         exitCode: null,
+        holdAcks: false,
+        unackedWhileHeld: 0,
       };
       const waiters: Array<() => void> = [];
       const notify = () => {
@@ -274,8 +376,11 @@ describe("@spookbox/gateway security & protocol integration", () => {
           wsState.outputTail = (
             wsState.outputTail + decoder.decode(frame.data, { stream: true })
           ).slice(-4096);
-          // ACK consumed bytes to drive credit-based flow control
-          ws.send(encodeFlowAck(wsState.consumedBytes));
+          if (wsState.holdAcks) {
+            wsState.unackedWhileHeld += frame.data.byteLength;
+          } else {
+            ws.send(encodeFlowAck(wsState.consumedBytes));
+          }
         }
         notify();
       });
@@ -309,7 +414,10 @@ describe("@spookbox/gateway security & protocol integration", () => {
       ws.send(encodePtyInput(encoder.encode("printf 'AFTER_%s\\n' CTRLC\n")));
       await waitFor(() => wsState.outputTail.includes("AFTER_CTRLC"));
 
-      // 3. 200,000-line output flood (~3.6 MB) through 64 KiB credit window
+      // 3. Deterministic 200,000-line output flood (~3.6 MB):
+      // Hold ACKs until the 64 KiB window fills so waitForWindow() deterministically pauses.
+      wsState.holdAcks = true;
+      wsState.unackedWhileHeld = 0;
       ws.send(
         encodePtyInput(
           encoder.encode(
@@ -317,6 +425,10 @@ describe("@spookbox/gateway security & protocol integration", () => {
           ),
         ),
       );
+      await waitFor(() => wsState.unackedWhileHeld >= 64 * 1024);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      wsState.holdAcks = false;
+      ws.send(encodeFlowAck(wsState.consumedBytes));
       await waitFor(
         () => wsState.outputTail.includes("FLOOD_COMPLETE"),
         20_000,

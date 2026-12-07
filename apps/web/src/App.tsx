@@ -18,6 +18,61 @@ function buildWsUrl(sandboxId: string, dims: TerminalDimensions): string {
   return `${scheme}//${window.location.host}/api/v1/sessions/${encodeURIComponent(sandboxId)}/pty?cols=${dims.cols}&rows=${dims.rows}`;
 }
 
+let cachedCsrfToken: string | null = null;
+let inFlightAuth: Promise<string> | null = null;
+
+async function ensureCsrfToken(): Promise<string> {
+  if (cachedCsrfToken) {
+    return cachedCsrfToken;
+  }
+  if (inFlightAuth) {
+    return await inFlightAuth;
+  }
+
+  inFlightAuth = (async () => {
+    const token = extractAndStripBootstrapToken(
+      window.location,
+      window.history,
+    );
+    if (token) {
+      const authRes = await fetch("/api/v1/auth/exchange", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      if (authRes.ok) {
+        const authJson = (await authRes.json()) as { csrfToken: string };
+        cachedCsrfToken = authJson.csrfToken;
+        return cachedCsrfToken;
+      }
+      // Fall through to cookie session recovery in case a stale URL with an
+      // already-consumed #token= was reopened in an authenticated browser.
+    }
+
+    const sessionRes = await fetch("/api/v1/auth/session", {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (sessionRes.ok) {
+      const sessionJson = (await sessionRes.json()) as { csrfToken: string };
+      cachedCsrfToken = sessionJson.csrfToken;
+      return cachedCsrfToken;
+    }
+
+    throw new Error(
+      "Missing or expired session; launch via the spookbox gateway bootstrap URL",
+    );
+  })();
+
+  try {
+    return await inFlightAuth;
+  } finally {
+    inFlightAuth = null;
+  }
+}
+
 export function App() {
   const [engine, setEngine] = useState<TerminalEngine>(resolveEngineFromQuery);
   const [backend, setBackend] = useState<string>("initializing");
@@ -77,30 +132,10 @@ export function App() {
       setAckedBytes(0);
 
       try {
-        // 1. Exchange one-time #token fragment once (immediately stripped from URL).
-        if (!csrfTokenRef.current) {
-          const token = extractAndStripBootstrapToken(
-            window.location,
-            window.history,
-          );
-          if (token) {
-            const authRes = await fetch("/api/v1/auth/exchange", {
-              method: "POST",
-              credentials: "same-origin",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ token }),
-            });
-            if (!authRes.ok) {
-              throw new Error(`Auth exchange failed (${authRes.status})`);
-            }
-            const authJson = (await authRes.json()) as { csrfToken: string };
-            csrfTokenRef.current = authJson.csrfToken;
-          } else {
-            throw new Error(
-              "Missing one-time #token fragment; launch via spookbox gateway URL",
-            );
-          }
-        }
+        // 1. Exchange one-time #token once (shared across StrictMode remounts) or recover from cookie on reload.
+        const csrfToken = await ensureCsrfToken();
+        if (cancelled) return;
+        csrfTokenRef.current = csrfToken;
 
         // 2. Mount selected terminal engine behind TerminalSurface.
         container.innerHTML = "";

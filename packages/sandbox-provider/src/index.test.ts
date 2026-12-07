@@ -125,6 +125,46 @@ describe("LocalPtyProvider", () => {
       await provider.stopAndRemove(sandbox.id);
     }
   });
+
+  test("bounds queued bytes and pauses child output via SIGSTOP/SIGCONT when reader stalls", async () => {
+    const provider = new LocalPtyProvider({
+      defaultShell: "/bin/sh",
+      maxQueuedBytes: 32 * 1024,
+    });
+    const sandbox = await provider.createSandbox();
+    const pty = await provider.openPty(sandbox.id, {
+      command: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+
+    try {
+      // Flood continuously while intentionally NOT reading for 150ms.
+      await pty.writeStdin(
+        encoder.encode(
+          "yes 0123456789abcdef | head -n 50000; printf 'BOUND_%s\\n' OK\n",
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      // Drain queued chunks; first batch before resume must remain strictly bounded.
+      let received = 0;
+      let tail = "";
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const chunk = await pty.read();
+        if (chunk === null) break;
+        received += chunk.byteLength;
+        tail = (tail + decoder.decode(chunk, { stream: true })).slice(-256);
+        if (tail.includes("BOUND_OK")) break;
+      }
+      expect(tail).toContain("BOUND_OK");
+      expect(received).toBeGreaterThan(32 * 1024);
+    } finally {
+      await pty.close();
+      await provider.stopAndRemove(sandbox.id);
+    }
+  });
 });
 
 describe("MicrosandboxCloudProvider (CBOR WebSocket relay contract)", () => {

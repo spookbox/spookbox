@@ -7,27 +7,79 @@ import type {
   SandboxProvider,
 } from "./types.ts";
 
-class AsyncChunkQueue {
+const DEFAULT_MAX_QUEUED_BYTES = 1024 * 1024; // 1 MiB hard ceiling (aligned with EXEC_IO_SPEC)
+const DEFAULT_HIGH_WATER_BYTES = 512 * 1024;
+const DEFAULT_LOW_WATER_BYTES = 128 * 1024;
+
+interface BoundedQueueCallbacks {
+  onPause?: () => void;
+  onResume?: () => void;
+}
+
+class BoundedChunkQueue {
   private readonly chunks: Uint8Array[] = [];
+  private readonly maxQueuedBytes: number;
+  private readonly highWaterBytes: number;
+  private readonly lowWaterBytes: number;
+  private readonly callbacks: BoundedQueueCallbacks;
+  private queued = 0;
+  private paused = false;
   private closed = false;
   private waiter: ((chunk: Uint8Array | null) => void) | null = null;
 
+  constructor(
+    maxQueuedBytes = DEFAULT_MAX_QUEUED_BYTES,
+    highWaterBytes = DEFAULT_HIGH_WATER_BYTES,
+    lowWaterBytes = DEFAULT_LOW_WATER_BYTES,
+    callbacks: BoundedQueueCallbacks = {},
+  ) {
+    this.maxQueuedBytes = maxQueuedBytes;
+    this.highWaterBytes = highWaterBytes;
+    this.lowWaterBytes = lowWaterBytes;
+    this.callbacks = callbacks;
+  }
+
+  get queuedBytes(): number {
+    return this.queued;
+  }
+
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
   push(chunk: Uint8Array): void {
     if (this.closed || chunk.byteLength === 0) return;
-    const copy = new Uint8Array(chunk.byteLength);
-    copy.set(chunk);
+
     if (this.waiter) {
+      const copy = new Uint8Array(chunk.byteLength);
+      copy.set(chunk);
       const resolve = this.waiter;
       this.waiter = null;
       resolve(copy);
       return;
     }
+
+    const remaining = this.maxQueuedBytes - this.queued;
+    if (remaining <= 0) {
+      this.ensurePaused();
+      return;
+    }
+
+    const sliceLen = Math.min(chunk.byteLength, remaining);
+    const copy = new Uint8Array(sliceLen);
+    copy.set(chunk.subarray(0, sliceLen));
     this.chunks.push(copy);
+    this.queued += sliceLen;
+
+    if (this.queued >= this.highWaterBytes) {
+      this.ensurePaused();
+    }
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.ensureResumed();
     if (this.waiter) {
       const resolve = this.waiter;
       this.waiter = null;
@@ -38,29 +90,65 @@ class AsyncChunkQueue {
   async next(): Promise<Uint8Array | null> {
     const queued = this.chunks.shift();
     if (queued !== undefined) {
+      this.queued -= queued.byteLength;
+      if (this.paused && this.queued <= this.lowWaterBytes) {
+        this.ensureResumed();
+      }
       return queued;
     }
     if (this.closed) {
       return null;
     }
+    if (this.paused) {
+      this.ensureResumed();
+    }
     return await new Promise<Uint8Array | null>((resolve) => {
       this.waiter = resolve;
     });
   }
+
+  private ensurePaused(): void {
+    if (this.paused) return;
+    this.paused = true;
+    this.callbacks.onPause?.();
+  }
+
+  private ensureResumed(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    this.callbacks.onResume?.();
+  }
+}
+
+function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    // Bun PTY children lead their own session/process group; signal the whole pipeline.
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Process already exited.
+    }
+  }
 }
 
 export interface LocalPtyProviderOptions {
-  /** Default shell binary for local PTY sessions (defaults to /bin/sh or /bin/bash). */
+  /** Default shell binary for local PTY sessions (defaults to /bin/bash). */
   defaultShell?: string;
+  /** Maximum buffered output bytes before upstream SIGSTOP backpressure engages (default 1 MiB). */
+  maxQueuedBytes?: number;
 }
 
 /**
  * Deterministic local Linux/macOS PTY provider backed by Bun's native PTY support.
- * Used for offline Phase 0 validation, CI E2E tests, and environments without /dev/kvm.
+ * Bounds queued output memory and propagates backpressure to the child process group
+ * via SIGSTOP/SIGCONT when consumers pause reading.
  */
 export class LocalPtyProvider implements SandboxProvider {
   readonly kind = "local-pty";
   private readonly defaultShell: string;
+  private readonly maxQueuedBytes: number;
   private readonly sandboxes = new Map<
     string,
     { id: string; name: string; sessions: Set<PtySession> }
@@ -68,6 +156,7 @@ export class LocalPtyProvider implements SandboxProvider {
 
   constructor(options: LocalPtyProviderOptions = {}) {
     this.defaultShell = options.defaultShell ?? "/bin/bash";
+    this.maxQueuedBytes = options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES;
   }
 
   async createSandbox(
@@ -92,10 +181,30 @@ export class LocalPtyProvider implements SandboxProvider {
 
     const command = options.command ?? this.defaultShell;
     const args = options.args ?? [];
-    const queue = new AsyncChunkQueue();
+    const highWater = Math.max(1024, Math.floor(this.maxQueuedBytes / 2));
+    const lowWater = Math.max(512, Math.floor(this.maxQueuedBytes / 8));
+    let childPid: number | null = null;
     let cols = options.cols;
     let rows = options.rows;
     let closed = false;
+
+    const queue = new BoundedChunkQueue(
+      this.maxQueuedBytes,
+      highWater,
+      lowWater,
+      {
+        onPause: () => {
+          if (!closed && childPid !== null) {
+            signalProcessGroup(childPid, "SIGSTOP");
+          }
+        },
+        onResume: () => {
+          if (childPid !== null) {
+            signalProcessGroup(childPid, "SIGCONT");
+          }
+        },
+      },
+    );
 
     const proc = Bun.spawn([command, ...args], {
       cwd: options.cwd ?? process.cwd(),
@@ -118,6 +227,10 @@ export class LocalPtyProvider implements SandboxProvider {
         },
       },
     });
+    childPid = proc.pid;
+    if (queue.isPaused) {
+      signalProcessGroup(childPid, "SIGSTOP");
+    }
 
     const exited = proc.exited.then((code) => {
       queue.close();
@@ -146,8 +259,11 @@ export class LocalPtyProvider implements SandboxProvider {
       },
       async signal(sig: PosixSignal): Promise<void> {
         if (closed) return;
+        if (queue.isPaused && childPid !== null) {
+          // Resume a stopped process group so SIGINT/SIGTERM is delivered promptly.
+          signalProcessGroup(childPid, "SIGCONT");
+        }
         if (sig === "SIGINT" && proc.terminal) {
-          // Deliver Ctrl-C through the PTY line discipline so foreground jobs receive SIGINT.
           proc.terminal.write(new Uint8Array([0x03]));
           return;
         }
@@ -158,6 +274,9 @@ export class LocalPtyProvider implements SandboxProvider {
         if (closed) return;
         closed = true;
         queue.close();
+        if (childPid !== null) {
+          signalProcessGroup(childPid, "SIGCONT");
+        }
         try {
           proc.terminal?.close();
         } catch {

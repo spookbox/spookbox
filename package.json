@@ -1,0 +1,32 @@
+{
+  "name": "spookbox",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser-based terminal and microVM workspace powered by libghostty and microsandbox.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/spookbox/spookbox.git"
+  },
+  "packageManager": "bun@1.4.5",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "lint": "biome ci .",
+    "format": "biome format --write .",
+    "typecheck": "moon run :typecheck",
+    "test": "moon run :test",
+    "build": "moon run :build",
+    "check": "bun run lint && moon check --all",
+    "cve:check": "cve-lite . --fail-on high"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@moonrepo/cli": "2.6.6",
+    "@types/bun": "1.4.5",
+    "cve-lite-cli": "1.44.0",
+    "typescript": "7.0.2"
+  }
+}

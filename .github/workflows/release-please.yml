@@ -1,0 +1,134 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release-please-main
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Manage release PR and GitHub release
+    if: github.repository == 'spookbox/spookbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Guard against stale main runs and missing credentials
+        id: head-guard
+        env:
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_PLEASE != '' }}
+          HAS_SIGNING_KEY: ${{ secrets.GIT_SIGNING_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_RELEASE_TOKEN" != "true" ] || [ "$HAS_SIGNING_KEY" != "true" ]; then
+            echo "Skipping release-please: configure RELEASE_PLEASE and GIT_SIGNING_KEY repository secrets first."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin main
+          remote_head="$(git rev-parse FETCH_HEAD)"
+          if [ "$remote_head" != "$GITHUB_SHA" ]; then
+            echo "Skipping stale run: origin/main is $remote_head, triggering SHA is $GITHUB_SHA."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "origin/main matches triggering SHA ($GITHUB_SHA)."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run release-please
+        id: release
+        if: steps.head-guard.outputs.should_run == 'true'
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ secrets.RELEASE_PLEASE }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: Re-sign release PR commit with SSH key
+        if: steps.head-guard.outputs.should_run == 'true' && steps.release.outputs.prs_created == 'true'
+        env:
+          PR_JSON: ${{ steps.release.outputs.pr }}
+          RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE }}
+          GIT_SIGNING_KEY: ${{ secrets.GIT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          release_branch="$(jq -r '.headBranchName // empty' <<<"$PR_JSON")"
+          if [ -z "$release_branch" ]; then
+            echo "No release PR branch found in release-please output; skipping."
+            exit 0
+          fi
+          case "$release_branch" in
+            release-please--branches--*) ;;
+            *)
+              echo "Refusing to re-sign unexpected branch: $release_branch" >&2
+              exit 1
+              ;;
+          esac
+
+          git fetch --no-tags --depth=2 origin "refs/heads/${release_branch}:refs/remotes/origin/${release_branch}"
+          branch_head="$(git rev-parse "refs/remotes/origin/${release_branch}")"
+
+          parents="$(git rev-list --parents -n 1 "$branch_head")"
+          expected_parents="${branch_head} ${GITHUB_SHA}"
+          if [ "$parents" != "$expected_parents" ]; then
+            echo "Refusing to re-sign: expected single parent ${GITHUB_SHA}, got: ${parents}" >&2
+            exit 1
+          fi
+          commit_count="$(git rev-list --count "${GITHUB_SHA}..${branch_head}")"
+          if [ "$commit_count" != "1" ]; then
+            echo "Refusing to re-sign: expected 1 commit ahead of ${GITHUB_SHA}, got ${commit_count}" >&2
+            exit 1
+          fi
+
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/rp-sign.XXXXXX")"
+          trap 'rm -rf "$work_dir"' EXIT
+          key_file="${work_dir}/signing_key"
+          allowed_signers="${work_dir}/allowed_signers"
+          askpass_script="${work_dir}/askpass.sh"
+
+          printf '%s\n' "${GIT_SIGNING_KEY%$'\n'}" | tr -d '\r' > "$key_file"
+          chmod 600 "$key_file"
+          pub_key="$(ssh-keygen -y -f "$key_file")"
+          printf 'kaaloo@gmail.com %s\n' "$pub_key" > "$allowed_signers"
+
+          cat > "$askpass_script" <<'ASKPASS'
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "$RELEASE_PLEASE_TOKEN" ;;
+            *) printf '\n' ;;
+          esac
+          ASKPASS
+          chmod 700 "$askpass_script"
+
+          git checkout --detach "$branch_head"
+          git \
+            -c user.name="Luis Arias" \
+            -c user.email="kaaloo@gmail.com" \
+            -c gpg.format=ssh \
+            -c user.signingkey="$key_file" \
+            -c gpg.ssh.allowedSignersFile="$allowed_signers" \
+            commit --amend --no-edit --author="Luis Arias <kaaloo@gmail.com>" -S
+
+          git -c gpg.ssh.allowedSignersFile="$allowed_signers" verify-commit HEAD
+
+          git fetch --no-tags --depth=1 origin main
+          if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
+            echo "Skipping push: origin/main advanced while signing."
+            exit 0
+          fi
+
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass_script" \
+            git push --force-with-lease="refs/heads/${release_branch}:${branch_head}" \
+            origin "HEAD:refs/heads/${release_branch}"

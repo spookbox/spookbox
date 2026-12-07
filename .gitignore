@@ -1,0 +1,36 @@
+# Secrets and derived credentials - never commit
+.env
+.env.*
+!.env.example
+*.secret
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.kubeconfig
+kubeconfig*
+*.tfstate
+*.tfstate.*
+secrets/
+
+# Sensitive local outputs (named in the README structure map)
+private/
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/*.local
+*.swp
+
+# Dependencies and build outputs
+node_modules/
+dist/
+build/
+coverage/
+.moon/cache/
+.turbo/
+test-results/
+playwright-report/
+*.tsbuildinfo

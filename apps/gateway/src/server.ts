@@ -1,0 +1,648 @@
+import { lstatSync, realpathSync } from "node:fs";
+import path from "node:path";
+import {
+  CreditFlowController,
+  chunkBytes,
+  DEFAULT_FLOW_CONTROL_WINDOW_BYTES,
+  decodeFrame,
+  encodePtyOutput,
+  encodeServerControl,
+  FrameType,
+  ProtocolError,
+} from "@spookbox/protocol";
+import type {
+  PtySession,
+  SandboxHandle,
+  SandboxProvider,
+} from "@spookbox/sandbox-provider";
+import type { ServerWebSocket } from "bun";
+import { Hono } from "hono";
+import { z } from "zod";
+import { LoopbackAuthManager, type SessionRecord } from "./auth.ts";
+import type { HostingAdapter } from "./hosting.ts";
+import { AuditLogger } from "./logger.ts";
+
+const CreateSessionBodySchema = z
+  .object({
+    image: z.string().min(1).max(256).optional(),
+    cols: z.number().int().min(1).max(500).optional(),
+    rows: z.number().int().min(1).max(500).optional(),
+  })
+  .optional();
+
+const ExchangeTokenBodySchema = z.object({
+  token: z.string().min(1).max(128),
+});
+
+interface OwnedSandbox {
+  handle: SandboxHandle;
+  ownerSubject: string;
+  ownerSessionId: string;
+}
+
+interface PtySocketData {
+  sandboxId: string;
+  ownerSessionId: string;
+  ownerSubject: string;
+  cols: number;
+  rows: number;
+  bootMs: number;
+  pty?: PtySession;
+  flow?: CreditFlowController;
+  abort?: AbortController;
+}
+
+const MIME_TYPES: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+export interface GatewayServerHandle {
+  readonly port: number;
+  readonly hostname: string;
+  readonly baseUrl: string;
+  readonly wsBaseUrl: string;
+  readonly auth: LoopbackAuthManager;
+  readonly provider: SandboxProvider;
+  readonly logger: AuditLogger;
+  issueBootstrapToken(subject?: string): string;
+  stop(): Promise<void>;
+}
+
+export interface StartGatewayOptions {
+  adapter: HostingAdapter;
+  logger?: AuditLogger;
+  flowControlWindowBytes?: number;
+}
+
+function parseBoundInt(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+function resolveConfinedAssetPath(
+  rootRealPath: string,
+  requestPath: string,
+): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(requestPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+
+  const cleanRel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+  const candidate = path.resolve(rootRealPath, cleanRel);
+  if (
+    candidate !== rootRealPath &&
+    !candidate.startsWith(`${rootRealPath}${path.sep}`)
+  ) {
+    return null;
+  }
+
+  try {
+    const stat = lstatSync(candidate);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return null;
+    }
+    const real = realpathSync(candidate);
+    if (
+      real !== rootRealPath &&
+      !real.startsWith(`${rootRealPath}${path.sep}`)
+    ) {
+      return null;
+    }
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+export function startGatewayServer(
+  options: StartGatewayOptions,
+): GatewayServerHandle {
+  const { adapter } = options;
+  const logger = options.logger ?? new AuditLogger();
+  const auth = new LoopbackAuthManager();
+  const provider = adapter.createProvider();
+  const ownedSandboxes = new Map<string, OwnedSandbox>();
+  const flowWindow =
+    options.flowControlWindowBytes ?? DEFAULT_FLOW_CONTROL_WINDOW_BYTES;
+
+  const staticRootReal = adapter.staticAssetsDir
+    ? realpathSync(adapter.staticAssetsDir)
+    : null;
+
+  let boundPort = adapter.port;
+  const publicHostForAllowlist = (): Set<string> => {
+    if (adapter.allowedHosts) return new Set(adapter.allowedHosts);
+    const hosts = new Set<string>([`${adapter.hostname}:${boundPort}`]);
+    if (adapter.hostname === "127.0.0.1") {
+      hosts.add(`localhost:${boundPort}`);
+    } else if (adapter.hostname === "0.0.0.0") {
+      hosts.add(`127.0.0.1:${boundPort}`);
+      hosts.add(`localhost:${boundPort}`);
+    }
+    return hosts;
+  };
+
+  const publicOriginForAllowlist = (): Set<string> => {
+    if (adapter.allowedOrigins) return new Set(adapter.allowedOrigins);
+    const scheme = adapter.secureCookies ? "https" : "http";
+    const origins = new Set<string>();
+    for (const host of publicHostForAllowlist()) {
+      origins.add(`${scheme}://${host}`);
+    }
+    return origins;
+  };
+
+  const isAllowedHost = (hostHeader: string | null): boolean => {
+    if (!hostHeader) return false;
+    return publicHostForAllowlist().has(hostHeader.trim().toLowerCase());
+  };
+
+  const isAllowedOrigin = (originHeader: string | null): boolean => {
+    if (!originHeader) return false;
+    return publicOriginForAllowlist().has(originHeader.trim());
+  };
+
+  const applySecurityHeaders = (
+    headers: Headers,
+    requestHost: string | null,
+  ) => {
+    const wsScheme = adapter.secureCookies ? "wss" : "ws";
+    const wsOrigin = requestHost ? `${wsScheme}://${requestHost}` : undefined;
+    const policy = adapter.securityHeaders(wsOrigin);
+    headers.set("Content-Security-Policy", policy.contentSecurityPolicy);
+    headers.set("X-Frame-Options", policy.frameOptions);
+    headers.set("X-Content-Type-Options", policy.contentTypeOptions);
+    headers.set("Referrer-Policy", policy.referrerPolicy);
+  };
+
+  const app = new Hono();
+
+  app.use("*", async (c, next) => {
+    const hostHeader = c.req.header("host") ?? null;
+    if (!isAllowedHost(hostHeader)) {
+      logger.warn("http.host_rejected", {
+        path: c.req.path,
+        method: c.req.method,
+      });
+      const res = c.json({ error: "FORBIDDEN_HOST" }, 403);
+      applySecurityHeaders(res.headers, null);
+      return res;
+    }
+    await next();
+    applySecurityHeaders(c.res.headers, hostHeader);
+  });
+
+  app.get("/api/v1/health", (c) => {
+    return c.json({
+      status: "ok",
+      adapter: adapter.name,
+      mode: adapter.mode,
+      provider: provider.kind,
+      version: "0.1.0",
+    });
+  });
+
+  app.post("/api/v1/auth/exchange", async (c) => {
+    const origin = c.req.header("origin") ?? null;
+    if (origin !== null && !isAllowedOrigin(origin)) {
+      logger.warn("auth.exchange_origin_rejected");
+      return c.json({ error: "FORBIDDEN_ORIGIN" }, 403);
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "INVALID_JSON" }, 400);
+    }
+    const parsed = ExchangeTokenBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "INVALID_TOKEN_PAYLOAD" }, 400);
+    }
+
+    const session = auth.exchangeBootstrapToken(parsed.data.token);
+    if (!session) {
+      logger.warn("auth.exchange_failed");
+      return c.json({ error: "UNAUTHORIZED" }, 401);
+    }
+
+    logger.info("auth.exchange_succeeded", { subject: session.subject });
+    c.header(
+      "Set-Cookie",
+      auth.buildSetCookieHeader(session, adapter.secureCookies),
+    );
+    return c.json({
+      authenticated: true,
+      subject: session.subject,
+      csrfToken: session.csrfToken,
+    });
+  });
+
+  const requireAuthenticatedMutation = (
+    req: Request,
+  ):
+    | { ok: true; session: SessionRecord }
+    | { ok: false; status: 401 | 403; error: string } => {
+    const origin = req.headers.get("origin");
+    if (!isAllowedOrigin(origin)) {
+      return { ok: false, status: 403, error: "FORBIDDEN_ORIGIN" };
+    }
+    const session = auth.getSessionFromCookieHeader(req.headers.get("cookie"));
+    if (!session) {
+      return { ok: false, status: 401, error: "UNAUTHORIZED" };
+    }
+    if (!auth.verifyCsrf(session, req.headers.get("x-spookbox-csrf"))) {
+      return { ok: false, status: 403, error: "INVALID_CSRF" };
+    }
+    return { ok: true, session };
+  };
+
+  app.post("/api/v1/sessions", async (c) => {
+    const check = requireAuthenticatedMutation(c.req.raw);
+    if (!check.ok) {
+      logger.warn("session.create_denied", {
+        status: check.status,
+        reason: check.error,
+      });
+      return c.json({ error: check.error }, check.status);
+    }
+
+    let rawBody: unknown;
+    const text = await c.req.text();
+    if (text.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(text);
+      } catch {
+        return c.json({ error: "INVALID_JSON" }, 400);
+      }
+    }
+    const parsed = CreateSessionBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "INVALID_REQUEST" }, 400);
+    }
+
+    try {
+      const handle = await provider.createSandbox({
+        ...(parsed.data?.image ? { image: parsed.data.image } : {}),
+        ephemeral: true,
+      });
+      ownedSandboxes.set(handle.id, {
+        handle,
+        ownerSubject: check.session.subject,
+        ownerSessionId: check.session.sessionId,
+      });
+      logger.info("sandbox.created", {
+        sandboxId: handle.id,
+        provider: handle.provider,
+        bootMs: handle.bootMs,
+      });
+      return c.json(
+        {
+          sandboxId: handle.id,
+          name: handle.name,
+          provider: handle.provider,
+          bootMs: handle.bootMs,
+        },
+        201,
+      );
+    } catch (err) {
+      logger.error("sandbox.create_failed", {
+        reason: err instanceof Error ? err.message : "unknown",
+      });
+      return c.json({ error: "SANDBOX_CREATE_FAILED" }, 502);
+    }
+  });
+
+  app.delete("/api/v1/sessions/:sandboxId", async (c) => {
+    const check = requireAuthenticatedMutation(c.req.raw);
+    if (!check.ok) {
+      logger.warn("session.delete_denied", {
+        status: check.status,
+        reason: check.error,
+      });
+      return c.json({ error: check.error }, check.status);
+    }
+
+    const sandboxId = c.req.param("sandboxId");
+    const owned = ownedSandboxes.get(sandboxId);
+    if (!owned) {
+      return c.json({ error: "NOT_FOUND" }, 404);
+    }
+    if (owned.ownerSessionId !== check.session.sessionId) {
+      logger.warn("session.delete_idor_denied", {
+        sandboxId,
+        subject: check.session.subject,
+      });
+      return c.json({ error: "FORBIDDEN" }, 403);
+    }
+
+    ownedSandboxes.delete(sandboxId);
+    await provider.stopAndRemove(sandboxId);
+    logger.info("sandbox.removed", { sandboxId });
+    return c.json({ removed: true, sandboxId });
+  });
+
+  app.get("*", async (c) => {
+    if (!staticRootReal) {
+      return c.json({ error: "NOT_FOUND" }, 404);
+    }
+    const resolved =
+      resolveConfinedAssetPath(staticRootReal, c.req.path) ??
+      (c.req.path.includes(".")
+        ? null
+        : resolveConfinedAssetPath(staticRootReal, "/index.html"));
+    if (!resolved) {
+      return c.json({ error: "NOT_FOUND" }, 404);
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+    const file = Bun.file(resolved);
+    return new Response(file, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control":
+          ext === ".html" ? "no-store" : "public, max-age=31536000, immutable",
+      },
+    });
+  });
+
+  const startPtyPump = async (ws: ServerWebSocket<PtySocketData>) => {
+    const data = ws.data;
+    const abort = new AbortController();
+    const flow = new CreditFlowController(flowWindow);
+    data.abort = abort;
+    data.flow = flow;
+
+    let pty: PtySession;
+    try {
+      pty = await provider.openPty(data.sandboxId, {
+        cols: data.cols,
+        rows: data.rows,
+      });
+      data.pty = pty;
+    } catch (err) {
+      logger.error("pty.open_failed", {
+        sandboxId: data.sandboxId,
+        reason: err instanceof Error ? err.message : "unknown",
+      });
+      ws.sendBinary(
+        encodeServerControl({
+          type: "error",
+          code: "PTY_OPEN_FAILED",
+          message: "Failed to open interactive PTY session",
+        }),
+      );
+      ws.close(1011, "PTY open failed");
+      return;
+    }
+
+    logger.info("pty.opened", {
+      sandboxId: data.sandboxId,
+      ptySessionId: pty.id,
+      cols: pty.cols,
+      rows: pty.rows,
+    });
+
+    ws.sendBinary(
+      encodeServerControl({
+        type: "ready",
+        sessionId: pty.id,
+        provider: provider.kind,
+        cols: pty.cols,
+        rows: pty.rows,
+        bootMs: data.bootMs,
+        sandboxId: data.sandboxId,
+      }),
+    );
+
+    try {
+      while (!abort.signal.aborted) {
+        await flow.waitForWindow(abort.signal);
+        const chunk = await pty.read();
+        if (chunk === null) {
+          break;
+        }
+        for (const piece of chunkBytes(chunk)) {
+          if (abort.signal.aborted) break;
+          await flow.waitForWindow(abort.signal);
+          ws.sendBinary(encodePtyOutput(piece));
+          flow.recordSent(piece.byteLength);
+        }
+      }
+      if (!abort.signal.aborted) {
+        const exitCode = await pty.exited;
+        ws.sendBinary(encodeServerControl({ type: "exit", code: exitCode }));
+        logger.info("pty.exited", {
+          sandboxId: data.sandboxId,
+          ptySessionId: pty.id,
+          exitCode,
+          pauseCount: flow.stats().pauseCount,
+        });
+        ws.close(1000, "PTY exited");
+      }
+    } catch (err) {
+      if (!abort.signal.aborted) {
+        logger.error("pty.stream_error", {
+          sandboxId: data.sandboxId,
+          reason: err instanceof Error ? err.message : "unknown",
+        });
+        ws.sendBinary(
+          encodeServerControl({
+            type: "error",
+            code: "PTY_STREAM_ERROR",
+            message: "PTY stream interrupted",
+          }),
+        );
+        ws.close(1011, "PTY stream error");
+      }
+    } finally {
+      flow.close();
+      await pty.close();
+    }
+  };
+
+  const server = Bun.serve<PtySocketData>({
+    hostname: adapter.hostname,
+    port: adapter.port,
+    async fetch(req, srv) {
+      const url = new URL(req.url);
+      const match = /^\/api\/v1\/sessions\/([^/]+)\/pty$/.exec(url.pathname);
+      if (match && req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        const hostHeader = req.headers.get("host");
+        if (!isAllowedHost(hostHeader)) {
+          logger.warn("ws.host_rejected");
+          return new Response("Forbidden host", { status: 403 });
+        }
+
+        const originHeader = req.headers.get("origin");
+        if (!isAllowedOrigin(originHeader)) {
+          logger.warn("ws.origin_rejected");
+          return new Response("Forbidden origin", { status: 403 });
+        }
+
+        const session = auth.getSessionFromCookieHeader(
+          req.headers.get("cookie"),
+        );
+        if (!session) {
+          logger.warn("ws.unauthorized");
+          return new Response("Unauthorized", { status: 401 });
+        }
+
+        const sandboxId = decodeURIComponent(match[1] ?? "");
+        const owned = ownedSandboxes.get(sandboxId);
+        if (!owned) {
+          return new Response("Sandbox not found", { status: 404 });
+        }
+        if (owned.ownerSessionId !== session.sessionId) {
+          logger.warn("ws.idor_denied", {
+            sandboxId,
+            subject: session.subject,
+          });
+          return new Response("Forbidden", { status: 403 });
+        }
+
+        const cols = parseBoundInt(url.searchParams.get("cols"), 80, 1, 500);
+        const rows = parseBoundInt(url.searchParams.get("rows"), 24, 1, 500);
+
+        const upgraded = srv.upgrade(req, {
+          data: {
+            sandboxId,
+            ownerSessionId: session.sessionId,
+            ownerSubject: session.subject,
+            cols,
+            rows,
+            bootMs: owned.handle.bootMs,
+          },
+        });
+        if (upgraded) return undefined;
+        return new Response("WebSocket upgrade failed", { status: 400 });
+      }
+
+      return await app.fetch(req);
+    },
+    websocket: {
+      open(ws) {
+        void startPtyPump(ws);
+      },
+      async message(ws, raw) {
+        if (typeof raw === "string") {
+          ws.sendBinary(
+            encodeServerControl({
+              type: "error",
+              code: "TEXT_FRAME_REJECTED",
+              message: "Binary frames only",
+            }),
+          );
+          ws.close(1003, "Binary frames only");
+          return;
+        }
+        try {
+          const frame = decodeFrame(new Uint8Array(raw));
+          switch (frame.type) {
+            case FrameType.PtyInput:
+              await ws.data.pty?.writeStdin(frame.data);
+              break;
+            case FrameType.Resize:
+              await ws.data.pty?.resize(frame.cols, frame.rows);
+              break;
+            case FrameType.FlowAck:
+              ws.data.flow?.recordAck(frame.consumedBytes);
+              break;
+            case FrameType.ClientControl:
+              if (frame.payload.type === "signal") {
+                await ws.data.pty?.signal(frame.payload.signal);
+              } else if (frame.payload.type === "kill") {
+                await ws.data.pty?.signal("SIGKILL");
+              } else if (frame.payload.type === "detach") {
+                ws.close(1000, "Detached");
+              }
+              break;
+            default:
+              throw new ProtocolError(
+                "UNEXPECTED_CLIENT_FRAME",
+                "Frame type not accepted from client",
+              );
+          }
+        } catch (err) {
+          const code = err instanceof ProtocolError ? err.code : "FRAME_ERROR";
+          logger.warn("ws.invalid_frame", {
+            sandboxId: ws.data.sandboxId,
+            code,
+          });
+          ws.sendBinary(
+            encodeServerControl({
+              type: "error",
+              code,
+              message: "Invalid protocol frame",
+            }),
+          );
+          ws.close(1008, code);
+        }
+      },
+      close(ws) {
+        ws.data.abort?.abort();
+        ws.data.flow?.close("WebSocket closed");
+        void ws.data.pty?.close();
+        logger.info("ws.closed", { sandboxId: ws.data.sandboxId });
+      },
+    },
+  });
+
+  boundPort = server.port ?? adapter.port;
+  const scheme = adapter.secureCookies ? "https" : "http";
+  const wsScheme = adapter.secureCookies ? "wss" : "ws";
+  const hostDisplay =
+    adapter.hostname === "0.0.0.0" ? "127.0.0.1" : adapter.hostname;
+  const baseUrl = `${scheme}://${hostDisplay}:${boundPort}`;
+  const wsBaseUrl = `${wsScheme}://${hostDisplay}:${boundPort}`;
+
+  logger.info("gateway.started", {
+    adapter: adapter.name,
+    mode: adapter.mode,
+    provider: provider.kind,
+    port: boundPort,
+  });
+
+  return {
+    port: boundPort,
+    hostname: adapter.hostname,
+    baseUrl,
+    wsBaseUrl,
+    auth,
+    provider,
+    logger,
+    issueBootstrapToken(subject?: string) {
+      return auth.issueBootstrapToken(subject);
+    },
+    async stop() {
+      server.stop(true);
+      const ids = [...ownedSandboxes.keys()];
+      ownedSandboxes.clear();
+      await Promise.allSettled(ids.map((id) => provider.stopAndRemove(id)));
+      logger.info("gateway.stopped");
+    },
+  };
+}

@@ -1,0 +1,13 @@
+.git
+.github
+.moon/cache
+node_modules
+**/node_modules
+**/dist
+private
+coverage
+test-results
+playwright-report
+.env
+.env.*
+*.log

@@ -1,0 +1,140 @@
+import {
+  LocalPtyProvider,
+  MicrosandboxCloudProvider,
+  type SandboxProvider,
+} from "@spookbox/sandbox-provider";
+
+export type GatewayMode = "local" | "cloud" | "self-hosted";
+
+export interface SecurityHeaderPolicy {
+  readonly contentSecurityPolicy: string;
+  readonly frameOptions: string;
+  readonly contentTypeOptions: string;
+  readonly referrerPolicy: string;
+}
+
+/**
+ * Pluggable hosting-provider boundary decoupling core gateway routes from
+ * deployment targets (Docker/Node, Cloudflare Containers, GCP Cloud Run, SecNumCloud KVM).
+ */
+export interface HostingAdapter {
+  readonly name: string;
+  readonly mode: GatewayMode;
+  readonly hostname: string;
+  readonly port: number;
+  readonly secureCookies: boolean;
+  readonly staticAssetsDir: string | null;
+  readonly allowedOrigins: ReadonlySet<string> | null;
+  readonly allowedHosts: ReadonlySet<string> | null;
+  createProvider(): SandboxProvider;
+  securityHeaders(wsOrigin?: string): SecurityHeaderPolicy;
+}
+
+export interface DockerHostingAdapterOptions {
+  mode?: GatewayMode;
+  hostname?: string;
+  port?: number;
+  secureCookies?: boolean;
+  staticAssetsDir?: string | null;
+  provider?: SandboxProvider;
+  cloudApiKey?: string;
+  cloudApiUrl?: string;
+  cloudImage?: string;
+  allowedOrigins?: string[];
+  allowedHosts?: string[];
+}
+
+export function buildStrictCsp(connectWsOrigin?: string): string {
+  const connectSources = ["'self'"];
+  if (connectWsOrigin) {
+    connectSources.push(connectWsOrigin);
+  }
+  return [
+    "default-src 'none'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self'",
+    "img-src 'self' blob:",
+    "font-src 'self'",
+    `connect-src ${connectSources.join(" ")}`,
+    "worker-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+  ].join("; ");
+}
+
+/**
+ * Primary portable HostingAdapter for hardened Docker images and local CLI runs.
+ * Enforces loopback-only binding when running in `local` mode ([WEB R59, R60]).
+ */
+export class DockerHostingAdapter implements HostingAdapter {
+  readonly name = "docker-node";
+  readonly mode: GatewayMode;
+  readonly hostname: string;
+  readonly port: number;
+  readonly secureCookies: boolean;
+  readonly staticAssetsDir: string | null;
+  readonly allowedOrigins: ReadonlySet<string> | null;
+  readonly allowedHosts: ReadonlySet<string> | null;
+  private readonly explicitProvider?: SandboxProvider;
+  private readonly cloudApiKey?: string;
+  private readonly cloudApiUrl?: string;
+  private readonly cloudImage?: string;
+
+  constructor(options: DockerHostingAdapterOptions = {}) {
+    this.mode = options.mode ?? "local";
+    this.hostname = options.hostname ?? "127.0.0.1";
+    this.port = options.port ?? 8787;
+    this.secureCookies = options.secureCookies ?? this.mode !== "local";
+    this.staticAssetsDir = options.staticAssetsDir ?? null;
+    this.allowedOrigins = options.allowedOrigins
+      ? new Set(options.allowedOrigins)
+      : null;
+    this.allowedHosts = options.allowedHosts
+      ? new Set(options.allowedHosts)
+      : null;
+    if (options.provider) this.explicitProvider = options.provider;
+    if (options.cloudApiKey) this.cloudApiKey = options.cloudApiKey;
+    if (options.cloudApiUrl) this.cloudApiUrl = options.cloudApiUrl;
+    if (options.cloudImage) this.cloudImage = options.cloudImage;
+
+    // Hard block non-loopback binding in local developer profile ([WEB R59, R60]).
+    if (
+      this.mode === "local" &&
+      this.hostname !== "127.0.0.1" &&
+      this.hostname !== "localhost" &&
+      this.hostname !== "::1"
+    ) {
+      throw new Error(
+        `Refusing to bind local dev profile on non-loopback interface: ${this.hostname}`,
+      );
+    }
+  }
+
+  createProvider(): SandboxProvider {
+    if (this.explicitProvider) {
+      return this.explicitProvider;
+    }
+    if (this.mode === "cloud") {
+      const apiKey = this.cloudApiKey ?? process.env.MSB_API_KEY;
+      if (!apiKey) {
+        throw new Error("MSB_API_KEY is required in cloud mode");
+      }
+      return new MicrosandboxCloudProvider({
+        apiKey,
+        ...(this.cloudApiUrl ? { apiUrl: this.cloudApiUrl } : {}),
+        ...(this.cloudImage ? { defaultImage: this.cloudImage } : {}),
+      });
+    }
+    return new LocalPtyProvider();
+  }
+
+  securityHeaders(wsOrigin?: string): SecurityHeaderPolicy {
+    return {
+      contentSecurityPolicy: buildStrictCsp(wsOrigin),
+      frameOptions: "DENY",
+      contentTypeOptions: "nosniff",
+      referrerPolicy: "no-referrer",
+    };
+  }
+}

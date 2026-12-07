@@ -1,0 +1,347 @@
+import { describe, expect, test } from "bun:test";
+import {
+  decodeFrame,
+  encodeClientControl,
+  encodeFlowAck,
+  encodePtyInput,
+  encodeResize,
+  FrameType,
+} from "@spookbox/protocol";
+import {
+  AuditLogger,
+  DockerHostingAdapter,
+  type StructuredLogEntry,
+  startGatewayServer,
+} from "./index.ts";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+async function authenticateClient(
+  baseUrl: string,
+  token: string,
+): Promise<{ cookie: string; csrfToken: string }> {
+  const res = await fetch(`${baseUrl}/api/v1/auth/exchange`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: baseUrl,
+    },
+    body: JSON.stringify({ token }),
+  });
+  expect(res.status).toBe(200);
+  const setCookie = res.headers.get("set-cookie") ?? "";
+  expect(setCookie).toContain("HttpOnly");
+  expect(setCookie).toContain("SameSite=Strict");
+  const cookie = setCookie.split(";")[0] ?? "";
+  const body = (await res.json()) as { csrfToken: string };
+  expect(body.csrfToken.length).toBe(32);
+  return { cookie, csrfToken: body.csrfToken };
+}
+
+describe("@spookbox/gateway security & protocol integration", () => {
+  test("refuses non-loopback binding in local mode ([WEB R59, R60])", () => {
+    expect(
+      () =>
+        new DockerHostingAdapter({
+          mode: "local",
+          hostname: "0.0.0.0",
+          port: 0,
+        }),
+    ).toThrow(/non-loopback/);
+  });
+
+  test("enforces strict ANSSI CSP, single-use token exchange, Origin/CSRF, and IDOR 403 on HTTP & WS", async () => {
+    const logs: StructuredLogEntry[] = [];
+    const gw = startGatewayServer({
+      adapter: new DockerHostingAdapter({
+        mode: "local",
+        hostname: "127.0.0.1",
+        port: 0,
+      }),
+      logger: new AuditLogger((entry) => logs.push(entry)),
+    });
+
+    try {
+      // 1. Strict ANSSI HTTP CSP & security headers on health endpoint
+      const healthRes = await fetch(`${gw.baseUrl}/api/v1/health`);
+      expect(healthRes.status).toBe(200);
+      const csp = healthRes.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval'");
+      expect(csp).not.toContain("'unsafe-inline'");
+      expect(csp).not.toContain("'unsafe-eval'");
+      expect(csp).not.toContain("data:");
+      expect(healthRes.headers.get("x-frame-options")).toBe("DENY");
+      expect(healthRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(healthRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+      // 2. Single-use token exchange (replay returns 401)
+      const tokenA = gw.issueBootstrapToken("user-a");
+      const userA = await authenticateClient(gw.baseUrl, tokenA);
+      const replay = await fetch(`${gw.baseUrl}/api/v1/auth/exchange`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: gw.baseUrl },
+        body: JSON.stringify({ token: tokenA }),
+      });
+      expect(replay.status).toBe(401);
+
+      // 3. Unauthenticated session creation -> 401; bad origin -> 403
+      const unauth = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: { Origin: gw.baseUrl },
+      });
+      expect(unauth.status).toBe(401);
+
+      const evilOrigin = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Origin: "https://evil.example",
+          Cookie: userA.cookie,
+          "X-Spookbox-CSRF": userA.csrfToken,
+        },
+      });
+      expect(evilOrigin.status).toBe(403);
+
+      // 4. User A creates a sandbox; User B cannot delete or WS-attach to it (IDOR -> 403)
+      const createRes = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Origin: gw.baseUrl,
+          Cookie: userA.cookie,
+          "X-Spookbox-CSRF": userA.csrfToken,
+        },
+      });
+      expect(createRes.status).toBe(201);
+      const { sandboxId } = (await createRes.json()) as { sandboxId: string };
+
+      const tokenB = gw.issueBootstrapToken("user-b");
+      const userB = await authenticateClient(gw.baseUrl, tokenB);
+
+      const idorDelete = await fetch(
+        `${gw.baseUrl}/api/v1/sessions/${sandboxId}`,
+        {
+          method: "DELETE",
+          headers: {
+            Origin: gw.baseUrl,
+            Cookie: userB.cookie,
+            "X-Spookbox-CSRF": userB.csrfToken,
+          },
+        },
+      );
+      expect(idorDelete.status).toBe(403);
+
+      // Cross-origin WS upgrade -> 403; unauthenticated WS -> 401; User B IDOR WS -> 403
+      const wsBadOrigin = await fetch(
+        `${gw.baseUrl}/api/v1/sessions/${sandboxId}/pty`,
+        {
+          headers: {
+            Upgrade: "websocket",
+            Connection: "Upgrade",
+            Origin: "https://evil.example",
+            Cookie: userA.cookie,
+          },
+        },
+      );
+      expect(wsBadOrigin.status).toBe(403);
+
+      const wsNoAuth = await fetch(
+        `${gw.baseUrl}/api/v1/sessions/${sandboxId}/pty`,
+        {
+          headers: {
+            Upgrade: "websocket",
+            Connection: "Upgrade",
+            Origin: gw.baseUrl,
+          },
+        },
+      );
+      expect(wsNoAuth.status).toBe(401);
+
+      const wsIdor = await fetch(
+        `${gw.baseUrl}/api/v1/sessions/${sandboxId}/pty`,
+        {
+          headers: {
+            Upgrade: "websocket",
+            Connection: "Upgrade",
+            Origin: gw.baseUrl,
+            Cookie: userB.cookie,
+          },
+        },
+      );
+      expect(wsIdor.status).toBe(403);
+
+      // Confirm zero secrets appear in structured JSON logs
+      const serializedLogs = JSON.stringify(logs);
+      expect(serializedLogs).not.toContain(tokenA);
+      expect(serializedLogs).not.toContain(tokenB);
+      expect(serializedLogs).not.toContain(userA.csrfToken);
+      expect(serializedLogs).not.toContain(userA.cookie);
+    } finally {
+      await gw.stop();
+    }
+  });
+
+  test("streams binary PTY I/O, resize, SIGINT, credit-based backpressure on 200k-line flood, and zero PTY bytes in logs", async () => {
+    const logs: StructuredLogEntry[] = [];
+    const gw = startGatewayServer({
+      adapter: new DockerHostingAdapter({
+        mode: "local",
+        hostname: "127.0.0.1",
+        port: 0,
+      }),
+      logger: new AuditLogger((entry) => logs.push(entry)),
+      flowControlWindowBytes: 64 * 1024, // 64 KiB window forces frequent real backpressure pauses
+    });
+
+    try {
+      const token = gw.issueBootstrapToken("flood-tester");
+      const { cookie, csrfToken } = await authenticateClient(gw.baseUrl, token);
+
+      const createRes = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Origin: gw.baseUrl,
+          Cookie: cookie,
+          "X-Spookbox-CSRF": csrfToken,
+        },
+      });
+      const { sandboxId } = (await createRes.json()) as { sandboxId: string };
+
+      const secretPtyMarker = "SENSITIVE_PTY_SECRET_DO_NOT_LOG_987654";
+      const WebSocketCtor = WebSocket as unknown as new (
+        url: string,
+        opts: { headers: Record<string, string> },
+      ) => WebSocket;
+      const ws = new WebSocketCtor(
+        `${gw.wsBaseUrl}/api/v1/sessions/${sandboxId}/pty?cols=80&rows=24`,
+        {
+          headers: {
+            Origin: gw.baseUrl,
+            Cookie: cookie,
+          },
+        },
+      );
+      ws.binaryType = "arraybuffer";
+
+      const wsState: {
+        consumedBytes: number;
+        totalOutputBytes: number;
+        outputTail: string;
+        readyReceived: boolean;
+        exitCode: number | null;
+      } = {
+        consumedBytes: 0,
+        totalOutputBytes: 0,
+        outputTail: "",
+        readyReceived: false,
+        exitCode: null,
+      };
+      const waiters: Array<() => void> = [];
+      const notify = () => {
+        for (const fn of waiters.splice(0, waiters.length)) fn();
+      };
+
+      const waitFor = async (pred: () => boolean, timeoutMs = 15_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred()) {
+          if (Date.now() > deadline) {
+            throw new Error(
+              `waitFor timed out; tail=${JSON.stringify(wsState.outputTail)}`,
+            );
+          }
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 25);
+            waiters.push(() => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+      };
+
+      ws.addEventListener("message", (event) => {
+        const frame = decodeFrame(new Uint8Array(event.data as ArrayBuffer));
+        if (frame.type === FrameType.ServerControl) {
+          if (frame.payload.type === "ready") {
+            wsState.readyReceived = true;
+          } else if (frame.payload.type === "exit") {
+            wsState.exitCode = frame.payload.code;
+          }
+        } else if (frame.type === FrameType.PtyOutput) {
+          wsState.totalOutputBytes += frame.data.byteLength;
+          wsState.consumedBytes =
+            (wsState.consumedBytes + frame.data.byteLength) >>> 0;
+          wsState.outputTail = (
+            wsState.outputTail + decoder.decode(frame.data, { stream: true })
+          ).slice(-4096);
+          // ACK consumed bytes to drive credit-based flow control
+          ws.send(encodeFlowAck(wsState.consumedBytes));
+        }
+        notify();
+      });
+
+      await waitFor(() => wsState.readyReceived);
+
+      // 1. Echo sensitive marker + UTF-8/grapheme + resize
+      ws.send(
+        encodePtyInput(
+          encoder.encode(`printf '${secretPtyMarker}_🦀\\n'; stty size\n`),
+        ),
+      );
+      await waitFor(
+        () =>
+          wsState.outputTail.includes(`${secretPtyMarker}_🦀`) &&
+          wsState.outputTail.includes("24 80"),
+      );
+
+      ws.send(encodeResize(120, 40));
+      ws.send(encodePtyInput(encoder.encode("stty size\n")));
+      await waitFor(() => wsState.outputTail.includes("40 120"));
+
+      // 2. SIGINT control frame (split marker avoids matching PTY command echo)
+      ws.send(
+        encodePtyInput(
+          encoder.encode("printf 'BLOCK_%s\\n' ING; sleep 30; echo NOPE\n"),
+        ),
+      );
+      await waitFor(() => wsState.outputTail.includes("BLOCK_ING"));
+      ws.send(encodeClientControl({ type: "signal", signal: "SIGINT" }));
+      ws.send(encodePtyInput(encoder.encode("printf 'AFTER_%s\\n' CTRLC\n")));
+      await waitFor(() => wsState.outputTail.includes("AFTER_CTRLC"));
+
+      // 3. 200,000-line output flood (~3.6 MB) through 64 KiB credit window
+      ws.send(
+        encodePtyInput(
+          encoder.encode(
+            "yes 0123456789abcdef | head -n 200000; printf 'FLOOD_%s\\n' COMPLETE\n",
+          ),
+        ),
+      );
+      await waitFor(
+        () => wsState.outputTail.includes("FLOOD_COMPLETE"),
+        20_000,
+      );
+      expect(wsState.totalOutputBytes).toBeGreaterThan(3_000_000);
+
+      // 4. Clean exit
+      ws.send(encodePtyInput(encoder.encode("exit 0\n")));
+      await waitFor(() => wsState.exitCode !== null);
+      expect(wsState.exitCode).toBe(0);
+
+      // 5. Verify credit-based flow control paused at least once and zero PTY bytes leaked to logs
+      const exitLog = logs.find((entry) => entry.event === "pty.exited");
+      expect(exitLog).toBeDefined();
+      expect(Number(exitLog?.meta?.pauseCount ?? 0)).toBeGreaterThan(0);
+
+      const serializedLogs = JSON.stringify(logs);
+      expect(serializedLogs).not.toContain(secretPtyMarker);
+      expect(serializedLogs).not.toContain("0123456789abcdef");
+      expect(serializedLogs).not.toContain(token);
+      expect(
+        logs.every((entry) => /^\d{4}-\d{2}-\d{2}T/.test(entry.timestamp)),
+      ).toBe(true);
+    } finally {
+      await gw.stop();
+    }
+  });
+});

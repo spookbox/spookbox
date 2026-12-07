@@ -1,0 +1,26 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/",
+  "name": "spookbox-gateway",
+  "compatibility_date": "2026-11-01",
+  "containers": [
+    {
+      "class_name": "SpookboxGatewayContainer",
+      "image": "../../deploy/docker/Dockerfile",
+      "max_instances": 5
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "class_name": "SpookboxGatewayContainer",
+        "name": "SPOOKBOX_GATEWAY"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SpookboxGatewayContainer"]
+    }
+  ]
+}

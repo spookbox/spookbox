@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "Spookbox Mono";
+  src: url("/fonts/jetbrains-mono-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: "Spookbox Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.spookbox-terminal-host {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: #0b1020;
+}
+
+.spookbox-terminal-host canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Base layout for restty managed pane container when paneStyles is disabled for strict CSP */
+.restty-pane-root,
+.restty-pane-split,
+.restty-pane {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.restty-pane-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.restty-pane-ime-input {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.restty-native-scroll-host {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: none;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.restty-native-scroll-host::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+.restty-native-scroll-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}

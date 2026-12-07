@@ -7,6 +7,7 @@ import {
   encodeResize,
   FrameType,
 } from "@spookbox/protocol";
+import { TestPtyProvider } from "@spookbox/sandbox-provider";
 import {
   AuditLogger,
   DockerHostingAdapter,
@@ -51,6 +52,15 @@ describe("@spookbox/gateway security & protocol integration", () => {
     ).toThrow(/non-loopback/);
   });
 
+  test("uses MicrosandboxLocalProvider by default in local mode instead of host shells", () => {
+    const adapter = new DockerHostingAdapter({
+      mode: "local",
+      hostname: "127.0.0.1",
+      port: 0,
+    });
+    expect(adapter.createProvider().kind).toBe("microsandbox-local");
+  });
+
   test("fails closed in self-hosted mode without an explicit isolated provider", () => {
     const adapter = new DockerHostingAdapter({
       mode: "self-hosted",
@@ -70,6 +80,7 @@ describe("@spookbox/gateway security & protocol integration", () => {
       logger: new AuditLogger(() => {}),
     });
     try {
+      expect(gw.provider.kind).toBe("microsandbox-local");
       expect(gw.baseUrl).toBe(`http://[::1]:${gw.port}`);
       expect(gw.wsBaseUrl).toBe(`ws://[::1]:${gw.port}`);
       const res = await fetch(`${gw.baseUrl}/api/v1/health`);
@@ -172,6 +183,7 @@ describe("@spookbox/gateway security & protocol integration", () => {
         mode: "local",
         hostname: "127.0.0.1",
         port: 0,
+        provider: new TestPtyProvider(),
       }),
       logger: new AuditLogger((entry) => logs.push(entry)),
     });
@@ -316,6 +328,7 @@ describe("@spookbox/gateway security & protocol integration", () => {
         mode: "local",
         hostname: "127.0.0.1",
         port: 0,
+        provider: new TestPtyProvider(),
       }),
       logger: new AuditLogger((entry) => logs.push(entry)),
       flowControlWindowBytes: 64 * 1024, // 64 KiB window forces frequent real backpressure pauses

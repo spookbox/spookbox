@@ -1,16 +1,26 @@
 export {
-  LocalPtyProvider,
-  type LocalPtyProviderOptions,
-} from "./local-pty.ts";
-export {
   DEFAULT_MICROSANDBOX_CLOUD_URL,
   MicrosandboxCloudProvider,
   type MicrosandboxCloudProviderOptions,
 } from "./microsandbox-cloud.ts";
 export {
+  type MicrosandboxExecEvent,
+  type MicrosandboxExecHandleLike,
+  type MicrosandboxExecOptionsBuilderLike,
+  type MicrosandboxExecSinkLike,
+  type MicrosandboxLocalContextLike,
+  type MicrosandboxLocalModule,
+  MicrosandboxLocalProvider,
+  type MicrosandboxLocalProviderOptions,
   type MicrosandboxNativeProbeResult,
+  type MicrosandboxSandboxBuilderLike,
+  type MicrosandboxSandboxLike,
   probeMicrosandboxNative,
 } from "./microsandbox-local.ts";
+export {
+  TestPtyProvider,
+  type TestPtyProviderOptions,
+} from "./test-pty.ts";
 export type {
   PtyOpenOptions,
   PtySession,

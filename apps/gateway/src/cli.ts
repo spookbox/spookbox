@@ -50,6 +50,11 @@ const adapter = new DockerHostingAdapter({
   secureCookies: process.env.SPOOKBOX_SECURE_COOKIES === "true",
   staticAssetsDir,
   ...(process.env.MSB_API_URL ? { cloudApiUrl: process.env.MSB_API_URL } : {}),
+  ...(process.env.SPOOKBOX_LOCAL_IMAGE
+    ? { localImage: process.env.SPOOKBOX_LOCAL_IMAGE }
+    : {}),
+  ...(process.env.MSB_HOME ? { localHome: process.env.MSB_HOME } : {}),
+  localAutoInstall: process.env.SPOOKBOX_LOCAL_AUTO_INSTALL === "true",
   ...(allowedHosts ? { allowedHosts } : {}),
   ...(allowedOrigins ? { allowedOrigins } : {}),
 });

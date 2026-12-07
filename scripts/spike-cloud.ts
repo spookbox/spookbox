@@ -2,7 +2,7 @@
 import {
   MicrosandboxCloudProvider,
   probeMicrosandboxNative,
-} from "@spookbox/sandbox-provider";
+} from "../packages/sandbox-provider/src/index.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

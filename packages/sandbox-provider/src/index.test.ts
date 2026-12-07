@@ -5,9 +5,12 @@ import {
   typedMessage,
 } from "@microsandbox/agent-client";
 import {
-  LocalPtyProvider,
   MicrosandboxCloudProvider,
+  type MicrosandboxExecEvent,
+  type MicrosandboxLocalModule,
+  MicrosandboxLocalProvider,
   probeMicrosandboxNative,
+  TestPtyProvider,
 } from "./index.ts";
 
 const decoder = new TextDecoder();
@@ -58,9 +61,9 @@ function packAgentFrame(
   return out;
 }
 
-describe("LocalPtyProvider", () => {
+describe("TestPtyProvider (test-only harness for CI without /dev/kvm)", () => {
   test("spawns interactive PTY, echoes UTF-8/graphemes, resizes via SIGWINCH, and exits cleanly", async () => {
-    const provider = new LocalPtyProvider({ defaultShell: "/bin/sh" });
+    const provider = new TestPtyProvider({ defaultShell: "/bin/sh" });
     const sandbox = await provider.createSandbox();
     const pty = await provider.openPty(sandbox.id, {
       command: "/bin/sh",
@@ -96,7 +99,7 @@ describe("LocalPtyProvider", () => {
   });
 
   test("delivers SIGINT to interrupt a blocking command", async () => {
-    const provider = new LocalPtyProvider({ defaultShell: "/bin/sh" });
+    const provider = new TestPtyProvider({ defaultShell: "/bin/sh" });
     const sandbox = await provider.createSandbox();
     const pty = await provider.openPty(sandbox.id, {
       command: "/bin/sh",
@@ -127,7 +130,7 @@ describe("LocalPtyProvider", () => {
   });
 
   test("pauses interactive bash foreground job via kernel tcflow without WIFSTOPPED or dropped lines when reader stalls", async () => {
-    const provider = new LocalPtyProvider({
+    const provider = new TestPtyProvider({
       defaultShell: "/bin/bash",
       maxQueuedBytes: 128 * 1024, // 32 KiB high-water forces multiple pauses over ~440 KiB output
     });
@@ -380,14 +383,258 @@ describe("MicrosandboxCloudProvider (CBOR WebSocket relay contract)", () => {
   });
 });
 
+describe("MicrosandboxLocalProvider (@microsandbox/local contract)", () => {
+  test("creates local microVM via LocalContext, opens TTY stream, resizes (rows, cols), delivers signals, and retries transient destroy failure", async () => {
+    const builderCalls: Record<string, unknown> = {};
+    const execConfig: Record<string, unknown> = {};
+    const resizes: Array<{ rows: number; cols: number }> = [];
+    const signals: number[] = [];
+    const writes: string[] = [];
+    let killCalled = false;
+    let destroyAttempts = 0;
+
+    const events: Array<MicrosandboxExecEvent | null> = [
+      { kind: "started", pid: 7 },
+      { kind: "stdout", data: encoder.encode("LOCAL_MICROVM_READY\n") },
+      { kind: "stderr", data: encoder.encode("ERR_CHUNK\n") },
+      { kind: "exited", code: 130 },
+      null,
+    ];
+
+    const fakeModule: MicrosandboxLocalModule = {
+      isRuntimeInstalled: () => true,
+      LocalContext: class FakeLocalContext {
+        constructor(opts?: { home?: string; configPath?: string }) {
+          builderCalls.contextOpts = opts;
+        }
+        sandboxes = {
+          builder(name: string) {
+            builderCalls.name = name;
+            const b = {
+              image(v: string) {
+                builderCalls.image = v;
+                return b;
+              },
+              cpus(v: number) {
+                builderCalls.cpus = v;
+                return b;
+              },
+              memory(v: number) {
+                builderCalls.memory = v;
+                return b;
+              },
+              rootDisk(v: number) {
+                builderCalls.rootDisk = v;
+                return b;
+              },
+              ephemeral(v: boolean) {
+                builderCalls.ephemeral = v;
+                return b;
+              },
+              maxDurationSeconds(v: number) {
+                builderCalls.maxDurationSeconds = v;
+                return b;
+              },
+              idleTimeoutSeconds(v: number) {
+                builderCalls.idleTimeoutSeconds = v;
+                return b;
+              },
+              deploymentProfile(v: string) {
+                builderCalls.deploymentProfile = v;
+                return b;
+              },
+              replace() {
+                builderCalls.replace = true;
+                return b;
+              },
+              async create() {
+                return {
+                  id: "msb_local_vm_1",
+                  name,
+                  async execStreamWith(
+                    cmd: string,
+                    configure: Parameters<
+                      MicrosandboxLocalModule["LocalContext"] extends new (
+                        ...a: never[]
+                      ) => infer C
+                        ? C extends {
+                            sandboxes: {
+                              builder(n: string): {
+                                create(): Promise<infer S>;
+                              };
+                            };
+                          }
+                          ? S extends { execStreamWith: infer F }
+                            ? F
+                            : never
+                          : never
+                        : never
+                    >[1],
+                  ) {
+                    execConfig.cmd = cmd;
+                    const eb = {
+                      args(a: string[]) {
+                        execConfig.args = a;
+                        return eb;
+                      },
+                      cwd(c: string) {
+                        execConfig.cwd = c;
+                        return eb;
+                      },
+                      envs(e: Record<string, string>) {
+                        execConfig.envs = e;
+                        return eb;
+                      },
+                      stdinPipe() {
+                        execConfig.stdinPipe = true;
+                        return eb;
+                      },
+                      tty(t: boolean) {
+                        execConfig.tty = t;
+                        return eb;
+                      },
+                    };
+                    configure(eb);
+                    return {
+                      async recv() {
+                        return events.shift() ?? null;
+                      },
+                      async takeStdin() {
+                        return {
+                          async write(data: Uint8Array | string) {
+                            writes.push(
+                              typeof data === "string"
+                                ? data
+                                : decoder.decode(data),
+                            );
+                          },
+                          async close() {},
+                        };
+                      },
+                      async wait() {
+                        return { code: 130, success: false };
+                      },
+                      async signal(sig: number) {
+                        signals.push(sig);
+                      },
+                      async kill() {
+                        killCalled = true;
+                      },
+                      async resize(rows: number, cols: number) {
+                        resizes.push({ rows, cols });
+                      },
+                    };
+                  },
+                  async destroy() {
+                    destroyAttempts += 1;
+                    if (destroyAttempts === 1) {
+                      throw new Error("transient destroy timeout");
+                    }
+                  },
+                };
+              },
+            };
+            return b;
+          },
+        };
+      },
+    };
+
+    const provider = new MicrosandboxLocalProvider({
+      defaultImage: "alpine:3.21",
+      home: "/tmp/msb-home-test",
+      loadModule: async () => fakeModule,
+    });
+
+    const handle = await provider.createSandbox({
+      name: "local-vm-test",
+      vcpus: 2,
+      memoryMib: 1024,
+      diskSizeMib: 2048,
+      ephemeral: true,
+    });
+    expect(handle.id).toBe("msb_local_vm_1");
+    expect(handle.provider).toBe("microsandbox-local");
+    expect(builderCalls.image).toBe("alpine:3.21");
+    expect(builderCalls.cpus).toBe(2);
+    expect(builderCalls.memory).toBe(1024);
+    expect(builderCalls.rootDisk).toBe(2048);
+    expect(builderCalls.ephemeral).toBe(true);
+    expect(builderCalls.deploymentProfile).toBe("single-tenant");
+    expect(builderCalls.contextOpts).toEqual({ home: "/tmp/msb-home-test" });
+
+    const pty = await provider.openPty(handle.id, {
+      command: "/bin/sh",
+      args: ["-l"],
+      cwd: "/workspace",
+      cols: 80,
+      rows: 24,
+    });
+    expect(execConfig.cmd).toBe("/bin/sh");
+    expect(execConfig.args).toEqual(["-l"]);
+    expect(execConfig.cwd).toBe("/workspace");
+    expect(execConfig.tty).toBe(true);
+    expect(execConfig.stdinPipe).toBe(true);
+    // Initial resize passes (rows=24, cols=80)
+    expect(resizes).toEqual([{ rows: 24, cols: 80 }]);
+
+    await pty.writeStdin(encoder.encode("hello_local_vm\n"));
+    expect(writes).toEqual(["hello_local_vm\n"]);
+
+    await pty.resize(132, 43);
+    expect(resizes[1]).toEqual({ rows: 43, cols: 132 });
+
+    await pty.signal("SIGINT");
+    await pty.signal("SIGKILL");
+    expect(signals).toEqual([2]);
+    expect(killCalled).toBe(true);
+
+    const first = await pty.read();
+    expect(decoder.decode(first ?? new Uint8Array())).toBe(
+      "LOCAL_MICROVM_READY\n",
+    );
+    const second = await pty.read();
+    expect(decoder.decode(second ?? new Uint8Array())).toBe("ERR_CHUNK\n");
+    expect(await pty.read()).toBeNull();
+    expect(await pty.exited).toBe(130);
+
+    // Transient destroy failure retains tracking so retry succeeds.
+    await expect(provider.stopAndRemove(handle.id)).rejects.toThrow(
+      /transient destroy timeout/,
+    );
+    await provider.stopAndRemove(handle.id);
+    expect(destroyAttempts).toBe(2);
+  });
+
+  test("fails closed with clear instructions when msb runtime is not installed and autoInstallRuntime is false", async () => {
+    const provider = new MicrosandboxLocalProvider({
+      autoInstallRuntime: false,
+      loadModule: async () => ({
+        isRuntimeInstalled: () => false,
+        LocalContext: class UnusedContext {
+          sandboxes = {
+            builder() {
+              throw new Error("should not reach builder");
+            },
+          };
+        },
+      }),
+    });
+
+    await expect(provider.createSandbox()).rejects.toThrow(
+      /Local microsandbox runtime.*not installed/i,
+    );
+  });
+});
+
 describe("probeMicrosandboxNative", () => {
-  test("reports structured availability status under Bun without throwing", async () => {
+  test("loads real @microsandbox/local N-API binding under Bun without throwing", async () => {
     const result = await probeMicrosandboxNative();
     expect(result.runtime).toStartWith("bun@");
-    expect(typeof result.available).toBe("boolean");
-    if (result.available) {
-      expect(result.exportCount).toBeGreaterThan(0);
-      expect(result.hasSandboxApi).toBe(true);
-    }
+    expect(result.available).toBe(true);
+    expect(result.exportCount).toBeGreaterThan(0);
+    expect(result.hasContextApi).toBe(true);
+    expect(result.hasSandboxApi).toBe(true);
+    expect(typeof result.runtimeInstalled).toBe("boolean");
   });
 });

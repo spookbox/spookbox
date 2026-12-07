@@ -1,6 +1,6 @@
 import {
-  LocalPtyProvider,
   MicrosandboxCloudProvider,
+  MicrosandboxLocalProvider,
   type SandboxProvider,
 } from "@spookbox/sandbox-provider";
 
@@ -40,6 +40,10 @@ export interface DockerHostingAdapterOptions {
   cloudApiKey?: string;
   cloudApiUrl?: string;
   cloudImage?: string;
+  localImage?: string;
+  localHome?: string;
+  localConfigPath?: string;
+  localAutoInstall?: boolean;
   allowedOrigins?: string[];
   allowedHosts?: string[];
 }
@@ -65,7 +69,9 @@ export function buildStrictCsp(connectWsOrigin?: string): string {
 
 /**
  * Primary portable HostingAdapter for hardened Docker images and local CLI runs.
- * Enforces loopback-only binding when running in `local` mode ([WEB R59, R60]).
+ * Enforces loopback-only binding when running in `local` mode ([WEB R59, R60])
+ * and runs local microsandbox microVMs via `MicrosandboxLocalProvider` (never
+ * falling back to unisolated host shells).
  */
 export class DockerHostingAdapter implements HostingAdapter {
   readonly name = "docker-node";
@@ -80,6 +86,10 @@ export class DockerHostingAdapter implements HostingAdapter {
   private readonly cloudApiKey?: string;
   private readonly cloudApiUrl?: string;
   private readonly cloudImage?: string;
+  private readonly localImage?: string;
+  private readonly localHome?: string;
+  private readonly localConfigPath?: string;
+  private readonly localAutoInstall?: boolean;
 
   constructor(options: DockerHostingAdapterOptions = {}) {
     this.mode = options.mode ?? "local";
@@ -97,6 +107,12 @@ export class DockerHostingAdapter implements HostingAdapter {
     if (options.cloudApiKey) this.cloudApiKey = options.cloudApiKey;
     if (options.cloudApiUrl) this.cloudApiUrl = options.cloudApiUrl;
     if (options.cloudImage) this.cloudImage = options.cloudImage;
+    if (options.localImage) this.localImage = options.localImage;
+    if (options.localHome) this.localHome = options.localHome;
+    if (options.localConfigPath) this.localConfigPath = options.localConfigPath;
+    if (options.localAutoInstall !== undefined) {
+      this.localAutoInstall = options.localAutoInstall;
+    }
 
     // Hard block non-loopback binding in local developer profile ([WEB R59, R60]).
     if (
@@ -132,7 +148,17 @@ export class DockerHostingAdapter implements HostingAdapter {
         "Self-hosted KVM multi-tenant microsandbox provider is not implemented in Phase 0; refusing to fall back to unisolated host shells.",
       );
     }
-    return new LocalPtyProvider();
+    const localImage = this.localImage ?? process.env.SPOOKBOX_LOCAL_IMAGE;
+    const localHome = this.localHome ?? process.env.MSB_HOME;
+    const autoInstall =
+      this.localAutoInstall ??
+      process.env.SPOOKBOX_LOCAL_AUTO_INSTALL === "true";
+    return new MicrosandboxLocalProvider({
+      ...(localImage ? { defaultImage: localImage } : {}),
+      ...(localHome ? { home: localHome } : {}),
+      ...(this.localConfigPath ? { configPath: this.localConfigPath } : {}),
+      autoInstallRuntime: autoInstall,
+    });
   }
 
   securityHeaders(wsOrigin?: string): SecurityHeaderPolicy {

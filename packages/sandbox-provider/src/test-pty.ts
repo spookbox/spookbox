@@ -122,11 +122,8 @@ function resolveLivePtySlavePath(pid: number): string | null {
 
 /**
  * Applies kernel-level POSIX TTY output flow control (`tcflow(TCOOFF/TCOON)`)
- * directly on the PTY slave line discipline. Unlike `SIGSTOP`, this never
- * triggers `WIFSTOPPED` in interactive job-control shells (`bash -i`), pauses
- * entire foreground pipelines/grandchildren writing to the PTY, works in raw
- * mode (`-ixon`), and immediately closes the slave descriptor so PTY EOF fires
- * cleanly when the child exits.
+ * directly on the PTY slave line discipline so foreground pipelines pause
+ * cleanly without `SIGSTOP`/`WIFSTOPPED` interference or dropped bytes.
  */
 function applyTtyOutputFlow(pid: number, action: "pause" | "resume"): boolean {
   const binding = getTcflowBinding();
@@ -266,21 +263,23 @@ class BoundedChunkQueue {
   }
 }
 
-export interface LocalPtyProviderOptions {
-  /** Default shell binary for local PTY sessions (defaults to /bin/bash). */
+export interface TestPtyProviderOptions {
+  /** Shell binary for test PTY sessions (defaults to /bin/bash). */
   defaultShell?: string;
   /** Maximum buffered output bytes before kernel TTY output flow control engages (default 1 MiB). */
   maxQueuedBytes?: number;
 }
 
 /**
- * Deterministic local Linux/macOS PTY provider backed by Bun's native PTY support.
- * Bounds queued output memory and propagates kernel-level backpressure via
- * POSIX `tcflow(TCOOFF/TCOON)` when reads stall, pausing entire foreground jobs
- * and pipelines without `SIGSTOP`/`WIFSTOPPED` interference or dropped bytes.
+ * TEST-ONLY host-process PTY harness for unit/CI environments lacking `/dev/kvm`
+ * or Apple Hypervisor.framework.
+ *
+ * WARNING: Provides NO VM or filesystem isolation. Never wire this provider as
+ * a gateway runtime mode; use `MicrosandboxLocalProvider` (local microVMs) or
+ * `MicrosandboxCloudProvider` (Managed Cloud microVMs) for all real sessions.
  */
-export class LocalPtyProvider implements SandboxProvider {
-  readonly kind = "local-pty";
+export class TestPtyProvider implements SandboxProvider {
+  readonly kind = "test-pty";
   private readonly defaultShell: string;
   private readonly maxQueuedBytes: number;
   private readonly sandboxes = new Map<
@@ -288,7 +287,7 @@ export class LocalPtyProvider implements SandboxProvider {
     { id: string; name: string; sessions: Set<PtySession> }
   >();
 
-  constructor(options: LocalPtyProviderOptions = {}) {
+  constructor(options: TestPtyProviderOptions = {}) {
     this.defaultShell = options.defaultShell ?? "/bin/bash";
     this.maxQueuedBytes = options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES;
   }
@@ -297,7 +296,7 @@ export class LocalPtyProvider implements SandboxProvider {
     options: SandboxCreateOptions = {},
   ): Promise<SandboxHandle> {
     const startedAt = performance.now();
-    const id = `local_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const id = `test_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const name = options.name ?? id;
     this.sandboxes.set(id, { id, name, sessions: new Set() });
     const bootMs = Math.max(0, Math.round(performance.now() - startedAt));
@@ -310,7 +309,7 @@ export class LocalPtyProvider implements SandboxProvider {
   ): Promise<PtySession> {
     const sandbox = this.sandboxes.get(sandboxId);
     if (!sandbox) {
-      throw new Error(`Local PTY sandbox not found: ${sandboxId}`);
+      throw new Error(`Test PTY sandbox not found: ${sandboxId}`);
     }
 
     const command = options.command ?? this.defaultShell;

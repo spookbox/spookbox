@@ -12,11 +12,12 @@ Spookbox ships a portable, hardened Docker image (`apps/gateway`) backed by a pl
 - `deploy/` — Portable hardened Docker image (`docker/`) and pluggable hosting target templates (`cloudflare-containers/`, `gcp-cloudrun/`, `secnumcloud-kvm/`)
 - `packages/` — Shared TypeScript workspace libraries (`@spookbox/protocol`, `@spookbox/sandbox-provider`, `@spookbox/terminal-adapter`)
 - `private/` — Gitignored local directory for sensitive audit notes, credentials, or diagnostic captures (created on demand; never committed)
-- `scripts/` — Standalone verification scripts (`spike-cloud.ts` for live Managed Cloud PTY validation)
+- `scripts/` — Standalone verification scripts (`spike-local.ts` for local `microsandbox` microVM validation, `spike-cloud.ts` for Managed Cloud validation)
 
 ## Prerequisites
 
 - [Bun `1.4.5`](https://bun.sh/) (`packageManager: bun@1.4.5`)
+- Local `microsandbox` runtime (`msb` + `libkrunfw`, via Apple Silicon Hypervisor.framework on macOS or `/dev/kvm` on Linux) for `SPOOKBOX_MODE=local` and `bun run spike:local`
 - [pre-commit](https://pre-commit.com/) (`uv tool install pre-commit`) and Go (for the local Gitleaks hook)
 - Docker (for building and smoke-testing `deploy/docker/Dockerfile`)
 
@@ -48,11 +49,17 @@ pre-commit run gitleaks
 pre-commit run cve-lite --all-files --hook-stage pre-push
 ```
 
-Run the local Phase 0 loopback gateway (binds `127.0.0.1` with a 256-bit one-time `#token=`):
+Run the local Phase 0 loopback gateway backed by local `microsandbox` microVMs (binds `127.0.0.1` with a 256-bit one-time `#token=`):
 
 ```bash
 bun run build
-bun run dev:gateway
+bun run dev:local
+```
+
+Run the live local `microsandbox` microVM PTY spike (Apple Silicon macOS or Linux `/dev/kvm`; set `SPOOKBOX_LOCAL_AUTO_INSTALL=true` to auto-install `msb` + `libkrunfw` if not already installed):
+
+```bash
+bun run spike:local
 ```
 
 Run the live Managed Cloud PTY validation spike (requires `MSB_API_KEY`):

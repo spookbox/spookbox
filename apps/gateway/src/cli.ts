@@ -49,6 +49,7 @@ const adapter = new DockerHostingAdapter({
   port,
   secureCookies: process.env.SPOOKBOX_SECURE_COOKIES === "true",
   staticAssetsDir,
+  ...(process.env.MSB_API_URL ? { cloudApiUrl: process.env.MSB_API_URL } : {}),
   ...(allowedHosts ? { allowedHosts } : {}),
   ...(allowedOrigins ? { allowedOrigins } : {}),
 });

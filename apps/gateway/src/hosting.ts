@@ -120,9 +120,10 @@ export class DockerHostingAdapter implements HostingAdapter {
       if (!apiKey) {
         throw new Error("MSB_API_KEY is required in cloud mode");
       }
+      const apiUrl = this.cloudApiUrl ?? process.env.MSB_API_URL;
       return new MicrosandboxCloudProvider({
         apiKey,
-        ...(this.cloudApiUrl ? { apiUrl: this.cloudApiUrl } : {}),
+        ...(apiUrl ? { apiUrl } : {}),
         ...(this.cloudImage ? { defaultImage: this.cloudImage } : {}),
       });
     }

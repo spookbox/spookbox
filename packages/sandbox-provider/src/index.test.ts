@@ -126,10 +126,10 @@ describe("LocalPtyProvider", () => {
     }
   });
 
-  test("pauses interactive bash foreground job via tpgid without dropping lines when reader stalls", async () => {
+  test("pauses interactive bash foreground job via kernel tcflow without WIFSTOPPED or dropped lines when reader stalls", async () => {
     const provider = new LocalPtyProvider({
       defaultShell: "/bin/bash",
-      maxQueuedBytes: 1024 * 1024,
+      maxQueuedBytes: 128 * 1024, // 32 KiB high-water forces multiple pauses over ~440 KiB output
     });
     const sandbox = await provider.createSandbox();
     const pty = await provider.openPty(sandbox.id, {
@@ -140,13 +140,13 @@ describe("LocalPtyProvider", () => {
     });
 
     try {
-      // Run a foreground job (distinct PGID from interactive bash) producing ~440 KiB while reader stalls.
+      // Disable software IXON and run a multi-process foreground pipeline producing ~440 KiB while reader stalls.
       await pty.writeStdin(
         encoder.encode(
-          "seq -f 'LINE_%06g_0123456789' 1 20000; printf 'BOUND_%s\\n' OK\n",
+          "stty -ixon; seq -f 'LINE_%06g_0123456789' 1 20000 | cat; printf 'BOUND_%s\\n' OK; exit 0\n",
         ),
       );
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 250));
 
       let full = "";
       const deadline = Date.now() + 15_000;
@@ -154,12 +154,13 @@ describe("LocalPtyProvider", () => {
         const chunk = await pty.read();
         if (chunk === null) break;
         full += decoder.decode(chunk, { stream: true });
-        if (full.includes("BOUND_OK")) break;
       }
       expect(full).toContain("LINE_000001_0123456789");
       expect(full).toContain("LINE_010000_0123456789");
       expect(full).toContain("LINE_020000_0123456789");
       expect(full).toContain("BOUND_OK");
+      expect(full).not.toContain("Stopped");
+      expect(await pty.exited).toBe(0);
     } finally {
       await pty.close();
       await provider.stopAndRemove(sandbox.id);

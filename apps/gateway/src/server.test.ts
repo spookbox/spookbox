@@ -486,4 +486,204 @@ describe("@spookbox/gateway security & protocol integration", () => {
       await gw.stop();
     }
   });
+
+  test("honors MSB_API_URL environment variable when constructing cloud provider", async () => {
+    let seenAuth: string | null = null;
+    const mockCloud = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        seenAuth = req.headers.get("authorization");
+        const url = new URL(req.url);
+        if (req.method === "POST" && url.pathname === "/v1/sandboxes") {
+          return Response.json({
+            id: "sb-env-url-1",
+            org_id: "org-1",
+            name: "env-url",
+            slug: "env-url",
+            status: "running",
+            status_reason: null,
+            ephemeral: true,
+            created_at: new Date().toISOString(),
+            started_at: new Date().toISOString(),
+            stopped_at: null,
+            last_failure_message: null,
+          });
+        }
+        return Response.json({ message: "ok" });
+      },
+    });
+
+    const prevKey = process.env.MSB_API_KEY;
+    const prevUrl = process.env.MSB_API_URL;
+    process.env.MSB_API_KEY = "msb_env_url_test_key";
+    process.env.MSB_API_URL = `http://127.0.0.1:${mockCloud.port}`;
+    try {
+      const adapter = new DockerHostingAdapter({
+        mode: "cloud",
+        hostname: "127.0.0.1",
+        port: 0,
+      });
+      const provider = adapter.createProvider();
+      const handle = await provider.createSandbox();
+      expect(handle.id).toBe("sb-env-url-1");
+      expect(seenAuth).toBe("Bearer msb_env_url_test_key");
+      await provider.stopAndRemove(handle.id);
+    } finally {
+      if (prevKey === undefined) {
+        delete process.env.MSB_API_KEY;
+      } else {
+        process.env.MSB_API_KEY = prevKey;
+      }
+      if (prevUrl === undefined) {
+        delete process.env.MSB_API_URL;
+      } else {
+        process.env.MSB_API_URL = prevUrl;
+      }
+      mockCloud.stop(true);
+    }
+  });
+
+  test("preserves client resize, stdin, and signal frames sent while provider.openPty() is pending", async () => {
+    const events: string[] = [];
+    let releaseOpen!: () => void;
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    let closeOutput!: () => void;
+    const outputDone = new Promise<null>((resolve) => {
+      closeOutput = () => resolve(null);
+    });
+
+    let currentCols = 80;
+    let currentRows = 24;
+    const slowProvider = {
+      kind: "slow-mock-cloud",
+      async createSandbox() {
+        return {
+          id: "sb_slow_1",
+          name: "sb_slow_1",
+          provider: "slow-mock-cloud",
+          bootMs: 25,
+        };
+      },
+      async openPty(_sandboxId: string, opts: { cols: number; rows: number }) {
+        currentCols = opts.cols;
+        currentRows = opts.rows;
+        await openGate;
+        return {
+          id: "pty_slow_1",
+          get cols() {
+            return currentCols;
+          },
+          get rows() {
+            return currentRows;
+          },
+          async read() {
+            return await outputDone;
+          },
+          async writeStdin(data: Uint8Array) {
+            events.push(`stdin:${decoder.decode(data)}`);
+          },
+          async resize(cols: number, rows: number) {
+            currentCols = cols;
+            currentRows = rows;
+            events.push(`resize:${cols}x${rows}`);
+          },
+          async signal(sig: string) {
+            events.push(`signal:${sig}`);
+          },
+          exited: outputDone.then(() => 0),
+          async close() {
+            closeOutput();
+          },
+        };
+      },
+      async stopAndRemove() {
+        closeOutput();
+      },
+    };
+
+    const gw = startGatewayServer({
+      adapter: new DockerHostingAdapter({
+        mode: "local",
+        hostname: "127.0.0.1",
+        port: 0,
+        provider: slowProvider,
+      }),
+      logger: new AuditLogger(() => {}),
+    });
+
+    try {
+      const token = gw.issueBootstrapToken("slow-pty-user");
+      const { cookie, csrfToken } = await authenticateClient(gw.baseUrl, token);
+      const createRes = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Origin: gw.baseUrl,
+          Cookie: cookie,
+          "X-Spookbox-CSRF": csrfToken,
+        },
+      });
+      const { sandboxId } = (await createRes.json()) as { sandboxId: string };
+
+      const WebSocketCtor = WebSocket as unknown as new (
+        url: string,
+        opts: { headers: Record<string, string> },
+      ) => WebSocket;
+      const ws = new WebSocketCtor(
+        `${gw.wsBaseUrl}/api/v1/sessions/${sandboxId}/pty?cols=80&rows=24`,
+        { headers: { Origin: gw.baseUrl, Cookie: cookie } },
+      );
+      ws.binaryType = "arraybuffer";
+
+      let readyCols = 0;
+      let readyRows = 0;
+      const readyPromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("Timed out waiting for ready")),
+          5_000,
+        );
+        ws.addEventListener("message", (event) => {
+          const frame = decodeFrame(new Uint8Array(event.data as ArrayBuffer));
+          if (
+            frame.type === FrameType.ServerControl &&
+            frame.payload.type === "ready"
+          ) {
+            readyCols = frame.payload.cols;
+            readyRows = frame.payload.rows;
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      await new Promise<void>((resolve) =>
+        ws.addEventListener("open", () => resolve(), { once: true }),
+      );
+
+      // Send frames BEFORE openPty() resolves.
+      ws.send(encodeResize(100, 30));
+      ws.send(encodeResize(140, 44));
+      ws.send(encodePtyInput(encoder.encode("echo early\n")));
+      ws.send(encodeClientControl({ type: "signal", signal: "SIGINT" }));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      releaseOpen();
+      await readyPromise;
+
+      expect(readyCols).toBe(140);
+      expect(readyRows).toBe(44);
+      expect(events).toEqual([
+        "resize:140x44",
+        "stdin:echo early\n",
+        "signal:SIGINT",
+      ]);
+
+      closeOutput();
+      ws.close();
+    } finally {
+      await gw.stop();
+    }
+  });
 });

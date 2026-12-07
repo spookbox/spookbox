@@ -1,4 +1,11 @@
-import { readFileSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import {
+  closeSync,
+  constants,
+  openSync,
+  readFileSync,
+  readlinkSync,
+} from "node:fs";
 import { POSIX_SIGNAL_NUMBERS, type PosixSignal } from "@spookbox/protocol";
 import type {
   PtyOpenOptions,
@@ -12,8 +19,147 @@ const DEFAULT_MAX_QUEUED_BYTES = 1024 * 1024; // 1 MiB ceiling (aligned with EXE
 const DEFAULT_HIGH_WATER_BYTES = 256 * 1024;
 const DEFAULT_LOW_WATER_BYTES = 64 * 1024;
 
+interface TcflowBinding {
+  readonly tcflow: (fd: number, action: number) => number;
+  readonly tcooff: number;
+  readonly tcoon: number;
+}
+
+let cachedTcflow: TcflowBinding | null | undefined;
+
+function getTcflowBinding(): TcflowBinding | null {
+  if (cachedTcflow !== undefined) {
+    return cachedTcflow;
+  }
+  const candidates =
+    process.platform === "darwin"
+      ? [
+          { path: "/usr/lib/libSystem.B.dylib", tcooff: 1, tcoon: 2 },
+          { path: "libSystem.B.dylib", tcooff: 1, tcoon: 2 },
+        ]
+      : process.platform === "linux"
+        ? [
+            { path: "libc.so.6", tcooff: 0, tcoon: 1 },
+            { path: "libc.musl-x86_64.so.1", tcooff: 0, tcoon: 1 },
+            { path: "libc.musl-aarch64.so.1", tcooff: 0, tcoon: 1 },
+          ]
+        : [];
+
+  for (const candidate of candidates) {
+    try {
+      const lib = dlopen(candidate.path, {
+        tcflow: {
+          args: [FFIType.i32, FFIType.i32],
+          returns: FFIType.i32,
+        },
+      });
+      cachedTcflow = {
+        tcflow: lib.symbols.tcflow,
+        tcooff: candidate.tcooff,
+        tcoon: candidate.tcoon,
+      };
+      return cachedTcflow;
+    } catch {
+      // Try next libc path.
+    }
+  }
+  cachedTcflow = null;
+  return null;
+}
+
+/**
+ * Resolves the live PTY slave path for `pid` without caching stale device paths,
+ * ensuring flow control never touches a recycled `/dev/pts/*` device.
+ */
+function resolveLivePtySlavePath(pid: number): string | null {
+  if (process.platform === "linux") {
+    for (const fdNum of [0, 1, 2]) {
+      try {
+        const target = readlinkSync(`/proc/${pid}/fd/${fdNum}`);
+        if (/^\/dev\/pts\/\d+$/.test(target)) {
+          return target;
+        }
+      } catch {
+        // Check next descriptor or fall back to controlling terminal tty_nr.
+      }
+    }
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) return null;
+      const fields = stat.slice(closeParen + 2).split(" ");
+      // fields[4] = tty_nr (field 7 in proc(5))
+      const ttyNr = Number.parseInt(fields[4] ?? "", 10);
+      if (!Number.isInteger(ttyNr) || ttyNr <= 0) return null;
+      const major = (ttyNr >> 8) & 0xff;
+      const minor = (ttyNr & 0xff) | ((ttyNr >> 12) & 0xfff00);
+      if (major === 136 && minor >= 0) {
+        return `/dev/pts/${minor}`;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  if (process.platform === "darwin") {
+    try {
+      const out = Bun.spawnSync(["ps", "-o", "tty=", "-p", String(pid)], {
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      if (out.exitCode !== 0) return null;
+      const tty = new TextDecoder().decode(out.stdout).trim();
+      if (/^ttys\d+$/.test(tty)) {
+        return `/dev/${tty}`;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Applies kernel-level POSIX TTY output flow control (`tcflow(TCOOFF/TCOON)`)
+ * directly on the PTY slave line discipline. Unlike `SIGSTOP`, this never
+ * triggers `WIFSTOPPED` in interactive job-control shells (`bash -i`), pauses
+ * entire foreground pipelines/grandchildren writing to the PTY, works in raw
+ * mode (`-ixon`), and immediately closes the slave descriptor so PTY EOF fires
+ * cleanly when the child exits.
+ */
+function applyTtyOutputFlow(pid: number, action: "pause" | "resume"): boolean {
+  const binding = getTcflowBinding();
+  if (!binding) return false;
+  const slavePath = resolveLivePtySlavePath(pid);
+  if (!slavePath) return false;
+  let fd: number | null = null;
+  try {
+    fd = openSync(
+      slavePath,
+      constants.O_RDWR | constants.O_NOCTTY | constants.O_NONBLOCK,
+    );
+    return (
+      binding.tcflow(
+        fd,
+        action === "pause" ? binding.tcooff : binding.tcoon,
+      ) === 0
+    );
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors on transient slave fd.
+      }
+    }
+  }
+}
+
 interface BoundedQueueCallbacks {
-  onPause?: () => void;
+  onPause?: () => boolean;
   onResume?: () => void;
 }
 
@@ -62,9 +208,10 @@ class BoundedChunkQueue {
 
     const remaining = this.maxQueuedBytes - this.queued;
     if (remaining <= 0) {
-      // Re-signal pause in case a new foreground PGID started producing bytes.
-      this.paused = true;
-      this.callbacks.onPause?.();
+      // Re-engage kernel output flow control in case IXANY restarted output.
+      if (this.callbacks.onPause?.() !== false) {
+        this.paused = true;
+      }
       return;
     }
 
@@ -74,9 +221,10 @@ class BoundedChunkQueue {
     this.chunks.push(copy);
     this.queued += sliceLen;
 
-    if (this.queued >= this.highWaterBytes) {
-      this.paused = true;
-      this.callbacks.onPause?.();
+    if (this.queued >= this.highWaterBytes && !this.paused) {
+      if (this.callbacks.onPause?.() !== false) {
+        this.paused = true;
+      }
     }
   }
 
@@ -118,48 +266,18 @@ class BoundedChunkQueue {
   }
 }
 
-/**
- * Reads the PTY's controlling foreground process group ID (`tpgid`) from
- * Linux `/proc/<pid>/stat` (field 8), enabling pause/resume of interactive
- * bash foreground jobs whose PGID differs from the shell leader's PID.
- */
-function readForegroundPgid(shellPid: number): number | null {
-  try {
-    const stat = readFileSync(`/proc/${shellPid}/stat`, "utf8");
-    const closeParen = stat.lastIndexOf(")");
-    if (closeParen === -1) return null;
-    const fields = stat.slice(closeParen + 2).split(" ");
-    // fields[0]=state(3), [1]=ppid(4), [2]=pgrp(5), [3]=session(6), [4]=tty_nr(7), [5]=tpgid(8)
-    const tpgid = Number.parseInt(fields[5] ?? "", 10);
-    return Number.isInteger(tpgid) && tpgid > 0 ? tpgid : null;
-  } catch {
-    return null;
-  }
-}
-
-function signalProcessGroup(pgid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-    try {
-      process.kill(pgid, signal);
-    } catch {
-      // Process group already exited.
-    }
-  }
-}
-
 export interface LocalPtyProviderOptions {
   /** Default shell binary for local PTY sessions (defaults to /bin/bash). */
   defaultShell?: string;
-  /** Maximum buffered output bytes before upstream SIGSTOP backpressure engages (default 1 MiB). */
+  /** Maximum buffered output bytes before kernel TTY output flow control engages (default 1 MiB). */
   maxQueuedBytes?: number;
 }
 
 /**
  * Deterministic local Linux/macOS PTY provider backed by Bun's native PTY support.
- * Bounds queued output memory and propagates SIGSTOP/SIGCONT to both the PTY
- * foreground job process group (`tpgid`) and the shell leader when reads stall.
+ * Bounds queued output memory and propagates kernel-level backpressure via
+ * POSIX `tcflow(TCOOFF/TCOON)` when reads stall, pausing entire foreground jobs
+ * and pipelines without `SIGSTOP`/`WIFSTOPPED` interference or dropped bytes.
  */
 export class LocalPtyProvider implements SandboxProvider {
   readonly kind = "local-pty";
@@ -203,38 +321,19 @@ export class LocalPtyProvider implements SandboxProvider {
     );
     const lowWater = Math.max(512, Math.floor(highWater / 4));
     let childPid: number | null = null;
-    const pausedPgids = new Set<number>();
+    let childExited = false;
     let cols = options.cols;
     let rows = options.rows;
     let closed = false;
 
-    const pauseUpstream = () => {
-      if (closed || childPid === null) return;
-      const targets = new Set<number>([childPid]);
-      const fgPgid = readForegroundPgid(childPid);
-      if (fgPgid !== null) {
-        targets.add(fgPgid);
-      }
-      for (const pgid of targets) {
-        if (!pausedPgids.has(pgid)) {
-          pausedPgids.add(pgid);
-          signalProcessGroup(pgid, "SIGSTOP");
-        }
-      }
+    const pauseUpstream = (): boolean => {
+      if (closed || childExited || childPid === null) return false;
+      return applyTtyOutputFlow(childPid, "pause");
     };
 
-    const resumeUpstream = () => {
-      if (childPid !== null) {
-        const fgPgid = readForegroundPgid(childPid);
-        if (fgPgid !== null) {
-          pausedPgids.add(fgPgid);
-        }
-        pausedPgids.add(childPid);
-      }
-      for (const pgid of pausedPgids) {
-        signalProcessGroup(pgid, "SIGCONT");
-      }
-      pausedPgids.clear();
+    const resumeUpstream = (): void => {
+      if (childExited || childPid === null) return;
+      applyTtyOutputFlow(childPid, "resume");
     };
 
     const queue = new BoundedChunkQueue(
@@ -274,6 +373,7 @@ export class LocalPtyProvider implements SandboxProvider {
     }
 
     const exited = proc.exited.then((code) => {
+      childExited = true;
       queue.close();
       return code;
     });
@@ -299,8 +399,8 @@ export class LocalPtyProvider implements SandboxProvider {
         proc.terminal.resize(nextCols, nextRows);
       },
       async signal(sig: PosixSignal): Promise<void> {
-        if (closed) return;
-        if (pausedPgids.size > 0 || queue.isPaused) {
+        if (closed || childExited) return;
+        if (queue.isPaused) {
           resumeUpstream();
         }
         if (sig === "SIGINT" && proc.terminal) {
@@ -320,16 +420,12 @@ export class LocalPtyProvider implements SandboxProvider {
         } catch {
           // Ignore already-closed terminal descriptor.
         }
-        if (childPid !== null) {
-          const fgPgid = readForegroundPgid(childPid);
-          if (fgPgid !== null && fgPgid !== childPid) {
-            signalProcessGroup(fgPgid, "SIGTERM");
+        if (!childExited) {
+          try {
+            proc.kill("SIGTERM");
+          } catch {
+            // Process already exited.
           }
-        }
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // Process already exited.
         }
         sandbox.sessions.delete(session);
       },

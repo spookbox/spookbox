@@ -8,6 +8,7 @@ import {
   encodePtyOutput,
   encodeServerControl,
   FrameType,
+  type PosixSignal,
   ProtocolError,
 } from "@spookbox/protocol";
 import type {
@@ -40,6 +41,14 @@ interface OwnedSandbox {
   ownerSessionId: string;
 }
 
+type PendingClientAction =
+  | { kind: "input"; data: Uint8Array }
+  | { kind: "resize"; cols: number; rows: number }
+  | { kind: "signal"; signal: PosixSignal };
+
+const MAX_PENDING_CLIENT_ACTIONS = 256;
+const MAX_PENDING_INPUT_BYTES = 64 * 1024;
+
 interface PtySocketData {
   sandboxId: string;
   ownerSessionId: string;
@@ -48,6 +57,9 @@ interface PtySocketData {
   rows: number;
   bootMs: number;
   pty?: PtySession;
+  ptyReady: boolean;
+  pendingActions: PendingClientAction[];
+  pendingInputBytes: number;
   flow?: CreditFlowController;
   abort?: AbortController;
 }
@@ -426,6 +438,39 @@ export function startGatewayServer(
     });
   });
 
+  const queuePendingAction = (
+    data: PtySocketData,
+    action: PendingClientAction,
+  ) => {
+    if (action.kind === "resize") {
+      const last = data.pendingActions[data.pendingActions.length - 1];
+      if (last?.kind === "resize") {
+        last.cols = action.cols;
+        last.rows = action.rows;
+        return;
+      }
+    }
+    if (data.pendingActions.length >= MAX_PENDING_CLIENT_ACTIONS) {
+      throw new ProtocolError(
+        "PRE_READY_BUFFER_OVERFLOW",
+        "Too many client frames received before PTY ready",
+      );
+    }
+    if (action.kind === "input") {
+      if (
+        data.pendingInputBytes + action.data.byteLength >
+        MAX_PENDING_INPUT_BYTES
+      ) {
+        throw new ProtocolError(
+          "PRE_READY_BUFFER_OVERFLOW",
+          "Client input exceeded pre-ready buffer limit",
+        );
+      }
+      data.pendingInputBytes += action.data.byteLength;
+    }
+    data.pendingActions.push(action);
+  };
+
   const startPtyPump = async (ws: ServerWebSocket<PtySocketData>) => {
     const data = ws.data;
     const abort = new AbortController();
@@ -439,43 +484,73 @@ export function startGatewayServer(
         cols: data.cols,
         rows: data.rows,
       });
-      data.pty = pty;
     } catch (err) {
-      logger.error("pty.open_failed", {
-        sandboxId: data.sandboxId,
-        reason: err instanceof Error ? err.message : "unknown",
-      });
-      ws.sendBinary(
-        encodeServerControl({
-          type: "error",
-          code: "PTY_OPEN_FAILED",
-          message: "Failed to open interactive PTY session",
-        }),
-      );
-      ws.close(1011, "PTY open failed");
+      if (!abort.signal.aborted) {
+        logger.error("pty.open_failed", {
+          sandboxId: data.sandboxId,
+          reason: err instanceof Error ? err.message : "unknown",
+        });
+        ws.sendBinary(
+          encodeServerControl({
+            type: "error",
+            code: "PTY_OPEN_FAILED",
+            message: "Failed to open interactive PTY session",
+          }),
+        );
+        ws.close(1011, "PTY open failed");
+      }
       return;
     }
 
-    logger.info("pty.opened", {
-      sandboxId: data.sandboxId,
-      ptySessionId: pty.id,
-      cols: pty.cols,
-      rows: pty.rows,
-    });
+    try {
+      if (abort.signal.aborted) {
+        return;
+      }
 
-    ws.sendBinary(
-      encodeServerControl({
-        type: "ready",
-        sessionId: pty.id,
-        provider: provider.kind,
+      // Replay any input/resize/signal frames queued while openPty() was pending.
+      while (data.pendingActions.length > 0 && !abort.signal.aborted) {
+        const action = data.pendingActions.shift();
+        if (!action) continue;
+        if (action.kind === "input") {
+          data.pendingInputBytes = Math.max(
+            0,
+            data.pendingInputBytes - action.data.byteLength,
+          );
+          await pty.writeStdin(action.data);
+        } else if (action.kind === "resize") {
+          await pty.resize(action.cols, action.rows);
+        } else {
+          await pty.signal(action.signal);
+        }
+      }
+
+      if (abort.signal.aborted) {
+        return;
+      }
+
+      // Synchronously transition from queued to direct dispatch with empty queue.
+      data.pty = pty;
+      data.ptyReady = true;
+
+      logger.info("pty.opened", {
+        sandboxId: data.sandboxId,
+        ptySessionId: pty.id,
         cols: pty.cols,
         rows: pty.rows,
-        bootMs: data.bootMs,
-        sandboxId: data.sandboxId,
-      }),
-    );
+      });
 
-    try {
+      ws.sendBinary(
+        encodeServerControl({
+          type: "ready",
+          sessionId: pty.id,
+          provider: provider.kind,
+          cols: pty.cols,
+          rows: pty.rows,
+          bootMs: data.bootMs,
+          sandboxId: data.sandboxId,
+        }),
+      );
+
       while (!abort.signal.aborted) {
         await flow.waitForWindow(abort.signal);
         const chunk = await pty.read();
@@ -516,6 +591,9 @@ export function startGatewayServer(
         ws.close(1011, "PTY stream error");
       }
     } finally {
+      data.ptyReady = false;
+      data.pendingActions.length = 0;
+      data.pendingInputBytes = 0;
       flow.close();
       await pty.close();
     }
@@ -572,6 +650,9 @@ export function startGatewayServer(
             cols,
             rows,
             bootMs: owned.handle.bootMs,
+            ptyReady: false,
+            pendingActions: [],
+            pendingInputBytes: 0,
           },
         });
         if (upgraded) return undefined;
@@ -599,20 +680,49 @@ export function startGatewayServer(
         try {
           const frame = decodeFrame(new Uint8Array(raw));
           switch (frame.type) {
-            case FrameType.PtyInput:
-              await ws.data.pty?.writeStdin(frame.data);
+            case FrameType.PtyInput: {
+              const copy = new Uint8Array(frame.data.byteLength);
+              copy.set(frame.data);
+              if (ws.data.ptyReady && ws.data.pty) {
+                await ws.data.pty.writeStdin(copy);
+              } else {
+                queuePendingAction(ws.data, { kind: "input", data: copy });
+              }
               break;
+            }
             case FrameType.Resize:
-              await ws.data.pty?.resize(frame.cols, frame.rows);
+              if (ws.data.ptyReady && ws.data.pty) {
+                await ws.data.pty.resize(frame.cols, frame.rows);
+              } else {
+                queuePendingAction(ws.data, {
+                  kind: "resize",
+                  cols: frame.cols,
+                  rows: frame.rows,
+                });
+              }
               break;
             case FrameType.FlowAck:
               ws.data.flow?.recordAck(frame.consumedBytes);
               break;
             case FrameType.ClientControl:
               if (frame.payload.type === "signal") {
-                await ws.data.pty?.signal(frame.payload.signal);
+                if (ws.data.ptyReady && ws.data.pty) {
+                  await ws.data.pty.signal(frame.payload.signal);
+                } else {
+                  queuePendingAction(ws.data, {
+                    kind: "signal",
+                    signal: frame.payload.signal,
+                  });
+                }
               } else if (frame.payload.type === "kill") {
-                await ws.data.pty?.signal("SIGKILL");
+                if (ws.data.ptyReady && ws.data.pty) {
+                  await ws.data.pty.signal("SIGKILL");
+                } else {
+                  queuePendingAction(ws.data, {
+                    kind: "signal",
+                    signal: "SIGKILL",
+                  });
+                }
               } else if (frame.payload.type === "detach") {
                 ws.close(1000, "Detached");
               }
@@ -640,6 +750,9 @@ export function startGatewayServer(
         }
       },
       close(ws) {
+        ws.data.ptyReady = false;
+        ws.data.pendingActions.length = 0;
+        ws.data.pendingInputBytes = 0;
         ws.data.abort?.abort();
         ws.data.flow?.close("WebSocket closed");
         void ws.data.pty?.close();

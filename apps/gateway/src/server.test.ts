@@ -686,4 +686,148 @@ describe("@spookbox/gateway security & protocol integration", () => {
       await gw.stop();
     }
   });
+
+  test("reserves immutable Cache-Control for hashed assets/ and requires revalidation for unhashed WASM", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import(
+      "node:fs"
+    );
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+
+    const dir = mkdtempSync(path.join(tmpdir(), "spookbox-static-"));
+    mkdirSync(path.join(dir, "assets"), { recursive: true });
+    mkdirSync(path.join(dir, "wasm"), { recursive: true });
+    writeFileSync(path.join(dir, "index.html"), "<!doctype html><html/>");
+    writeFileSync(path.join(dir, "assets", "app-abc123.js"), "console.log(1);");
+    writeFileSync(
+      path.join(dir, "wasm", "ghostty-vt.wasm"),
+      new Uint8Array([0, 97, 115, 109]),
+    );
+
+    const gw = startGatewayServer({
+      adapter: new DockerHostingAdapter({
+        mode: "local",
+        hostname: "127.0.0.1",
+        port: 0,
+        staticAssetsDir: dir,
+      }),
+      logger: new AuditLogger(() => {}),
+    });
+
+    try {
+      const htmlRes = await fetch(`${gw.baseUrl}/`);
+      expect(htmlRes.headers.get("cache-control")).toBe("no-store");
+
+      const hashedRes = await fetch(`${gw.baseUrl}/assets/app-abc123.js`);
+      expect(hashedRes.headers.get("cache-control")).toBe(
+        "public, max-age=31536000, immutable",
+      );
+
+      const wasmRes = await fetch(`${gw.baseUrl}/wasm/ghostty-vt.wasm`);
+      expect(wasmRes.headers.get("cache-control")).toBe(
+        "public, max-age=0, must-revalidate",
+      );
+    } finally {
+      await gw.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("automatically stops and removes abandoned ephemeral sandboxes after last WebSocket closes", async () => {
+    const removed: string[] = [];
+    let closeOutput!: () => void;
+    const outputDone = new Promise<null>((resolve) => {
+      closeOutput = () => resolve(null);
+    });
+    const trackingProvider = {
+      kind: "tracking-mock",
+      async createSandbox() {
+        return {
+          id: "sb_abandoned_1",
+          name: "sb_abandoned_1",
+          provider: "tracking-mock",
+          bootMs: 5,
+        };
+      },
+      async openPty() {
+        return {
+          id: "pty_abandoned_1",
+          cols: 80,
+          rows: 24,
+          async read() {
+            return await outputDone;
+          },
+          async writeStdin() {},
+          async resize() {},
+          async signal() {},
+          exited: outputDone.then(() => 0),
+          async close() {
+            closeOutput();
+          },
+        };
+      },
+      async stopAndRemove(id: string) {
+        removed.push(id);
+        closeOutput();
+      },
+    };
+
+    const gw = startGatewayServer({
+      adapter: new DockerHostingAdapter({
+        mode: "local",
+        hostname: "127.0.0.1",
+        port: 0,
+        provider: trackingProvider,
+      }),
+      logger: new AuditLogger(() => {}),
+      abandonedSandboxGraceMs: 60,
+    });
+
+    try {
+      const token = gw.issueBootstrapToken("abandon-user");
+      const { cookie, csrfToken } = await authenticateClient(gw.baseUrl, token);
+      const createRes = await fetch(`${gw.baseUrl}/api/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Origin: gw.baseUrl,
+          Cookie: cookie,
+          "X-Spookbox-CSRF": csrfToken,
+        },
+      });
+      const { sandboxId } = (await createRes.json()) as { sandboxId: string };
+
+      const WebSocketCtor = WebSocket as unknown as new (
+        url: string,
+        opts: { headers: Record<string, string> },
+      ) => WebSocket;
+      const ws = new WebSocketCtor(
+        `${gw.wsBaseUrl}/api/v1/sessions/${sandboxId}/pty?cols=80&rows=24`,
+        { headers: { Origin: gw.baseUrl, Cookie: cookie } },
+      );
+      ws.binaryType = "arraybuffer";
+
+      await new Promise<void>((resolve) => {
+        ws.addEventListener("message", (event) => {
+          const frame = decodeFrame(new Uint8Array(event.data as ArrayBuffer));
+          if (
+            frame.type === FrameType.ServerControl &&
+            frame.payload.type === "ready"
+          ) {
+            resolve();
+          }
+        });
+      });
+
+      // While connected, sandbox must NOT be cleaned up even beyond grace period.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(removed).toEqual([]);
+
+      // Simulate abrupt browser reload/close without explicit DELETE.
+      ws.close();
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      expect(removed).toEqual(["sb_abandoned_1"]);
+    } finally {
+      await gw.stop();
+    }
+  });
 });

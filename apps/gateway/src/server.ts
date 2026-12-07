@@ -39,7 +39,11 @@ interface OwnedSandbox {
   handle: SandboxHandle;
   ownerSubject: string;
   ownerSessionId: string;
+  activeSockets: number;
+  cleanupTimer?: ReturnType<typeof setTimeout> | undefined;
 }
+
+const DEFAULT_ABANDONED_SANDBOX_GRACE_MS = 30_000;
 
 type PendingClientAction =
   | { kind: "input"; data: Uint8Array }
@@ -95,6 +99,8 @@ export interface StartGatewayOptions {
   adapter: HostingAdapter;
   logger?: AuditLogger;
   flowControlWindowBytes?: number;
+  /** Grace period (ms) before stopping an ephemeral sandbox with no active WebSocket. */
+  abandonedSandboxGraceMs?: number;
 }
 
 function parseBoundInt(
@@ -164,6 +170,46 @@ export function startGatewayServer(
   const ownedSandboxes = new Map<string, OwnedSandbox>();
   const flowWindow =
     options.flowControlWindowBytes ?? DEFAULT_FLOW_CONTROL_WINDOW_BYTES;
+  const abandonedSandboxGraceMs =
+    options.abandonedSandboxGraceMs ?? DEFAULT_ABANDONED_SANDBOX_GRACE_MS;
+
+  const clearAbandonedTimer = (owned: OwnedSandbox) => {
+    if (owned.cleanupTimer !== undefined) {
+      clearTimeout(owned.cleanupTimer);
+      owned.cleanupTimer = undefined;
+    }
+  };
+
+  const scheduleAbandonedCleanup = (sandboxId: string) => {
+    const owned = ownedSandboxes.get(sandboxId);
+    if (!owned || owned.activeSockets > 0 || abandonedSandboxGraceMs <= 0) {
+      return;
+    }
+    clearAbandonedTimer(owned);
+    const timer = setTimeout(() => {
+      const current = ownedSandboxes.get(sandboxId);
+      if (!current || current !== owned || current.activeSockets > 0) {
+        return;
+      }
+      current.cleanupTimer = undefined;
+      void provider
+        .stopAndRemove(sandboxId)
+        .then(() => {
+          if (ownedSandboxes.get(sandboxId) === current) {
+            ownedSandboxes.delete(sandboxId);
+          }
+          logger.info("sandbox.abandoned_cleaned", { sandboxId });
+        })
+        .catch((err) => {
+          logger.error("sandbox.abandoned_cleanup_failed", {
+            sandboxId,
+            reason: err instanceof Error ? err.message : "unknown",
+          });
+        });
+    }, abandonedSandboxGraceMs);
+    timer.unref?.();
+    owned.cleanupTimer = timer;
+  };
 
   const staticRootReal = adapter.staticAssetsDir
     ? realpathSync(adapter.staticAssetsDir)
@@ -353,7 +399,9 @@ export function startGatewayServer(
         handle,
         ownerSubject: check.session.subject,
         ownerSessionId: check.session.sessionId,
+        activeSockets: 0,
       });
+      scheduleAbandonedCleanup(handle.id);
       logger.info("sandbox.created", {
         sandboxId: handle.id,
         provider: handle.provider,
@@ -399,6 +447,7 @@ export function startGatewayServer(
       return c.json({ error: "FORBIDDEN" }, 403);
     }
 
+    clearAbandonedTimer(owned);
     try {
       await provider.stopAndRemove(sandboxId);
     } catch (err) {
@@ -406,6 +455,7 @@ export function startGatewayServer(
         sandboxId,
         reason: err instanceof Error ? err.message : "unknown",
       });
+      scheduleAbandonedCleanup(sandboxId);
       return c.json({ error: "SANDBOX_REMOVE_FAILED" }, 502);
     }
     ownedSandboxes.delete(sandboxId);
@@ -426,14 +476,20 @@ export function startGatewayServer(
       return c.json({ error: "NOT_FOUND" }, 404);
     }
     const ext = path.extname(resolved).toLowerCase();
+    const relPath = path.relative(staticRootReal, resolved).replace(/\\/g, "/");
     const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+    const cacheControl =
+      ext === ".html"
+        ? "no-store"
+        : relPath.startsWith("assets/")
+          ? "public, max-age=31536000, immutable"
+          : "public, max-age=0, must-revalidate";
     const file = Bun.file(resolved);
     return new Response(file, {
       status: 200,
       headers: {
         "Content-Type": contentType,
-        "Cache-Control":
-          ext === ".html" ? "no-store" : "public, max-age=31536000, immutable",
+        "Cache-Control": cacheControl,
       },
     });
   });
@@ -663,6 +719,11 @@ export function startGatewayServer(
     },
     websocket: {
       open(ws) {
+        const owned = ownedSandboxes.get(ws.data.sandboxId);
+        if (owned) {
+          owned.activeSockets += 1;
+          clearAbandonedTimer(owned);
+        }
         void startPtyPump(ws);
       },
       async message(ws, raw) {
@@ -756,6 +817,13 @@ export function startGatewayServer(
         ws.data.abort?.abort();
         ws.data.flow?.close("WebSocket closed");
         void ws.data.pty?.close();
+        const owned = ownedSandboxes.get(ws.data.sandboxId);
+        if (owned) {
+          owned.activeSockets = Math.max(0, owned.activeSockets - 1);
+          if (owned.activeSockets === 0) {
+            scheduleAbandonedCleanup(ws.data.sandboxId);
+          }
+        }
         logger.info("ws.closed", { sandboxId: ws.data.sandboxId });
       },
     },
@@ -794,9 +862,14 @@ export function startGatewayServer(
     },
     async stop() {
       server.stop(true);
-      const ids = [...ownedSandboxes.keys()];
+      const entries = [...ownedSandboxes.entries()];
       ownedSandboxes.clear();
-      await Promise.allSettled(ids.map((id) => provider.stopAndRemove(id)));
+      for (const [, owned] of entries) {
+        clearAbandonedTimer(owned);
+      }
+      await Promise.allSettled(
+        entries.map(([id]) => provider.stopAndRemove(id)),
+      );
       logger.info("gateway.stopped");
     },
   };

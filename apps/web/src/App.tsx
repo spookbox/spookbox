@@ -113,12 +113,24 @@ export function App() {
         await fetch(`/api/v1/sessions/${encodeURIComponent(sbId)}`, {
           method: "DELETE",
           credentials: "same-origin",
+          keepalive: true,
           headers: { "X-Spookbox-CSRF": csrf },
         });
       } catch {
-        // Best-effort cleanup on unmount/engine swap.
+        // Best-effort cleanup on unmount/engine swap/pagehide.
       }
     };
+
+    const cleanupEffectSandbox = () => {
+      const sbId = effectSandboxId;
+      const csrf = effectCsrfToken;
+      effectSandboxId = null;
+      if (sbId && csrf) {
+        void deleteSandbox(sbId, csrf);
+      }
+    };
+
+    window.addEventListener("pagehide", cleanupEffectSandbox);
 
     const boot = async () => {
       setStatus("mounting");
@@ -180,10 +192,12 @@ export function App() {
         setProvider(created.provider);
         setBootMs(created.bootMs);
 
-        // 4. Connect framed binary WebSocket PTY.
+        // 4. Refresh terminal dimensions after async sandbox creation, then connect WS PTY.
+        const currentDims = surface.fit();
+        setDims(currentDims);
         setStatus("connecting");
         ptyClient = new BinaryPtyClient(
-          buildWsUrl(created.sandboxId, initialDims),
+          buildWsUrl(created.sandboxId, currentDims),
           {
             onOutput(chunk) {
               surface?.write(chunk);
@@ -235,17 +249,13 @@ export function App() {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("pagehide", cleanupEffectSandbox);
       if (clientRef.current === ptyClient) {
         clientRef.current = null;
       }
       ptyClient?.close();
       surface?.dispose();
-      const sbId = effectSandboxId;
-      const csrf = effectCsrfToken;
-      effectSandboxId = null;
-      if (sbId && csrf) {
-        void deleteSandbox(sbId, csrf);
-      }
+      cleanupEffectSandbox();
     };
   }, [engine]);
 

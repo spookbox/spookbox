@@ -20,8 +20,14 @@ spec:
           env:
             - name: SPOOKBOX_MODE
               value: cloud
+            - name: SPOOKBOX_PORT
+              value: "8787"
             - name: SPOOKBOX_SECURE_COOKIES
               value: "true"
+            - name: SPOOKBOX_ALLOWED_HOSTS
+              value: "spookbox.example.com,127.0.0.1:8787"
+            - name: SPOOKBOX_ALLOWED_ORIGINS
+              value: "https://spookbox.example.com"
             - name: MSB_API_KEY
               valueFrom:
                 secretKeyRef:

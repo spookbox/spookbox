@@ -1,5 +1,12 @@
 import type { PosixSignal } from "@spookbox/protocol";
 
+export interface SandboxProgressEvent {
+  readonly stage: "runtime" | "image" | "startup" | "ready";
+  readonly message: string;
+  readonly completedBytes?: number;
+  readonly totalBytes?: number | null;
+}
+
 export interface SandboxCreateOptions {
   /** OCI image reference (for microsandbox providers). Defaults to "alpine:latest". */
   image?: string;
@@ -19,6 +26,10 @@ export interface SandboxCreateOptions {
   ephemeral?: boolean;
   /** Cloud compute class when supported. */
   computeType?: "shared" | "standard";
+  /** Optional real-time progress callback for runtime setup, image pulls, and VM boot. */
+  onProgress?: (event: SandboxProgressEvent) => void;
+  /** Optional abort signal to cancel in-flight image pull or VM startup. */
+  signal?: AbortSignal;
 }
 
 export interface SandboxHandle {

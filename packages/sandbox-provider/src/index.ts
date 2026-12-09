@@ -4,6 +4,8 @@ export {
   type MicrosandboxCloudProviderOptions,
 } from "./microsandbox-cloud.ts";
 export {
+  type MicrosandboxCreationProgressEvent,
+  type MicrosandboxCreationProgressLike,
   type MicrosandboxExecEvent,
   type MicrosandboxExecHandleLike,
   type MicrosandboxExecOptionsBuilderLike,
@@ -13,6 +15,7 @@ export {
   MicrosandboxLocalProvider,
   type MicrosandboxLocalProviderOptions,
   type MicrosandboxNativeProbeResult,
+  type MicrosandboxRuntimeInfo,
   type MicrosandboxSandboxBuilderLike,
   type MicrosandboxSandboxLike,
   probeMicrosandboxNative,
@@ -26,5 +29,6 @@ export type {
   PtySession,
   SandboxCreateOptions,
   SandboxHandle,
+  SandboxProgressEvent,
   SandboxProvider,
 } from "./types.ts";

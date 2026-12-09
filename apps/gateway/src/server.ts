@@ -391,9 +391,24 @@ export function startGatewayServer(
     }
 
     try {
+      let lastByteLogAt = 0;
       const handle = await provider.createSandbox({
         ...(parsed.data?.image ? { image: parsed.data.image } : {}),
         ephemeral: true,
+        signal: c.req.raw.signal,
+        onProgress(ev) {
+          const now = performance.now();
+          if (ev.completedBytes !== undefined && now - lastByteLogAt < 1_000) {
+            return;
+          }
+          if (ev.completedBytes !== undefined) {
+            lastByteLogAt = now;
+          }
+          logger.info("sandbox.progress", {
+            stage: ev.stage,
+            message: ev.message,
+          });
+        },
       });
       ownedSandboxes.set(handle.id, {
         handle,

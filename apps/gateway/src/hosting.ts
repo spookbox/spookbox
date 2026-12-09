@@ -44,8 +44,24 @@ export interface DockerHostingAdapterOptions {
   localHome?: string;
   localConfigPath?: string;
   localAutoInstall?: boolean;
+  localLogLevel?: "trace" | "debug" | "info" | "warn" | "error";
   allowedOrigins?: string[];
   allowedHosts?: string[];
+}
+
+function parseLogLevel(
+  raw: string | undefined,
+): "trace" | "debug" | "info" | "warn" | "error" | undefined {
+  if (
+    raw === "trace" ||
+    raw === "debug" ||
+    raw === "info" ||
+    raw === "warn" ||
+    raw === "error"
+  ) {
+    return raw;
+  }
+  return undefined;
 }
 
 export function buildStrictCsp(connectWsOrigin?: string): string {
@@ -90,6 +106,12 @@ export class DockerHostingAdapter implements HostingAdapter {
   private readonly localHome?: string;
   private readonly localConfigPath?: string;
   private readonly localAutoInstall?: boolean;
+  private readonly localLogLevel?:
+    | "trace"
+    | "debug"
+    | "info"
+    | "warn"
+    | "error";
 
   constructor(options: DockerHostingAdapterOptions = {}) {
     this.mode = options.mode ?? "local";
@@ -113,6 +135,7 @@ export class DockerHostingAdapter implements HostingAdapter {
     if (options.localAutoInstall !== undefined) {
       this.localAutoInstall = options.localAutoInstall;
     }
+    if (options.localLogLevel) this.localLogLevel = options.localLogLevel;
 
     // Hard block non-loopback binding in local developer profile ([WEB R59, R60]).
     if (
@@ -153,10 +176,13 @@ export class DockerHostingAdapter implements HostingAdapter {
     const autoInstall =
       this.localAutoInstall ??
       process.env.SPOOKBOX_LOCAL_AUTO_INSTALL === "true";
+    const logLevel =
+      this.localLogLevel ?? parseLogLevel(process.env.SPOOKBOX_LOCAL_LOG_LEVEL);
     return new MicrosandboxLocalProvider({
       ...(localImage ? { defaultImage: localImage } : {}),
       ...(localHome ? { home: localHome } : {}),
       ...(this.localConfigPath ? { configPath: this.localConfigPath } : {}),
+      ...(logLevel ? { logLevel } : {}),
       autoInstallRuntime: autoInstall,
     });
   }

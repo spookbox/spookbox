@@ -4,6 +4,7 @@ import type {
   PtySession,
   SandboxCreateOptions,
   SandboxHandle,
+  SandboxProgressEvent,
   SandboxProvider,
 } from "./types.ts";
 
@@ -14,6 +15,9 @@ export interface MicrosandboxNativeProbeResult {
   hasContextApi: boolean;
   hasSandboxApi: boolean;
   runtimeInstalled: boolean;
+  msbPath?: string;
+  runtimeOrigin?: string;
+  runtimeVersion?: string | null;
   error?: string;
 }
 
@@ -59,6 +63,25 @@ export interface MicrosandboxSandboxLike {
   destroy(): Promise<void>;
 }
 
+export interface MicrosandboxCreationProgressEvent {
+  readonly kind: string;
+  readonly reference?: string;
+  readonly layerCount?: number;
+  readonly layerIndex?: number;
+  readonly downloadedBytes?: number;
+  readonly bytesRead?: number;
+  readonly totalDownloadBytes?: number | null;
+  readonly totalBytes?: number | null;
+  readonly completedBytes?: number;
+  readonly phase?: string;
+}
+
+export interface MicrosandboxCreationProgressLike
+  extends AsyncIterable<MicrosandboxCreationProgressEvent> {
+  cancel(): void;
+  awaitSandbox(): Promise<MicrosandboxSandboxLike>;
+}
+
 export interface MicrosandboxSandboxBuilderLike {
   image(image: string): this;
   cpus(count: number): this;
@@ -68,8 +91,11 @@ export interface MicrosandboxSandboxBuilderLike {
   maxDurationSeconds(secs: number): this;
   idleTimeoutSeconds(secs: number): this;
   deploymentProfile(profile: string): this;
+  logLevel?(level: string): this;
   replace(): this;
   create(): Promise<MicrosandboxSandboxLike>;
+  createWithProgress?(): Promise<MicrosandboxCreationProgressLike>;
+  createWithPullProgress?(): Promise<MicrosandboxCreationProgressLike>;
 }
 
 export interface MicrosandboxLocalContextLike {
@@ -78,13 +104,23 @@ export interface MicrosandboxLocalContextLike {
   };
 }
 
+export interface MicrosandboxRuntimeInfo {
+  msbPath: string;
+  libkrunfwPath: string;
+  origin: string;
+}
+
 export interface MicrosandboxLocalModule {
   LocalContext: new (options?: {
     home?: string;
     configPath?: string;
   }) => MicrosandboxLocalContextLike;
   isRuntimeInstalled?: (config?: { home?: string }) => boolean;
-  ensureRuntime?: (config?: { home?: string }) => Promise<unknown>;
+  resolveRuntime?: (config?: { home?: string }) => MicrosandboxRuntimeInfo;
+  resolveRuntimeVersion?: (executable: string) => Promise<string | null>;
+  ensureRuntime?: (config?: {
+    home?: string;
+  }) => Promise<MicrosandboxRuntimeInfo>;
   Sandbox?: unknown;
   Context?: unknown;
 }
@@ -97,10 +133,122 @@ async function defaultLoadLocalModule(): Promise<MicrosandboxLocalModule> {
   )) as unknown as MicrosandboxLocalModule;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${bytes} B`;
+}
+
+function mapCreationProgressEvent(
+  ev: MicrosandboxCreationProgressEvent,
+): SandboxProgressEvent {
+  switch (ev.kind) {
+    case "resolving":
+      return {
+        stage: "image",
+        message: `Resolving OCI image ${ev.reference ?? ""}`.trim(),
+      };
+    case "resolved":
+      return {
+        stage: "image",
+        message: `Resolved ${ev.reference ?? "image"} (${ev.layerCount ?? 0} layer(s)${ev.totalDownloadBytes ? `, ${formatBytes(ev.totalDownloadBytes)}` : ""})`,
+        ...(ev.totalDownloadBytes != null
+          ? { totalBytes: ev.totalDownloadBytes }
+          : {}),
+      };
+    case "layerDownloadProgress": {
+      const done = ev.downloadedBytes ?? 0;
+      const total = ev.totalBytes ?? null;
+      const pct =
+        total && total > 0 ? ` (${Math.round((done / total) * 100)}%)` : "";
+      return {
+        stage: "image",
+        message: `Downloading layer ${(ev.layerIndex ?? 0) + 1}: ${formatBytes(done)}${total ? ` / ${formatBytes(total)}` : ""}${pct}`,
+        completedBytes: done,
+        totalBytes: total,
+      };
+    }
+    case "layerDownloadComplete":
+      return {
+        stage: "image",
+        message: `Downloaded layer ${(ev.layerIndex ?? 0) + 1} (${formatBytes(ev.downloadedBytes ?? 0)})`,
+      };
+    case "layerDownloadVerifying":
+      return {
+        stage: "image",
+        message: `Verifying layer ${(ev.layerIndex ?? 0) + 1}`,
+      };
+    case "layerMaterializeStarted":
+      return {
+        stage: "image",
+        message: `Materializing layer ${(ev.layerIndex ?? 0) + 1}`,
+      };
+    case "layerMaterializeProgress": {
+      const done = ev.bytesRead ?? 0;
+      const total = ev.totalBytes ?? null;
+      const pct =
+        total && total > 0 ? ` (${Math.round((done / total) * 100)}%)` : "";
+      return {
+        stage: "image",
+        message: `Extracting layer ${(ev.layerIndex ?? 0) + 1}: ${formatBytes(done)}${total ? ` / ${formatBytes(total)}` : ""}${pct}`,
+        completedBytes: done,
+        totalBytes: total,
+      };
+    }
+    case "layerMaterializeWriting":
+      return {
+        stage: "image",
+        message: `Writing layer ${(ev.layerIndex ?? 0) + 1} to rootfs cache`,
+      };
+    case "layerMaterializeComplete":
+      return {
+        stage: "image",
+        message: `Materialized layer ${(ev.layerIndex ?? 0) + 1}`,
+      };
+    case "stitchMergingTrees":
+      return {
+        stage: "image",
+        message: `Stitching rootfs (${ev.layerCount ?? 0} layer(s))`,
+      };
+    case "stitchWritingFsmeta":
+      return { stage: "image", message: "Writing rootfs metadata" };
+    case "stitchWritingVmdk":
+      return { stage: "image", message: "Writing rootfs disk image (VMDK)" };
+    case "stitchComplete":
+      return { stage: "image", message: "Rootfs image ready" };
+    case "complete":
+      return {
+        stage: "image",
+        message: `Image ready: ${ev.reference ?? "rootfs"}`,
+      };
+    case "startup": {
+      const phase = ev.phase ?? "starting";
+      const done = ev.completedBytes ?? 0;
+      const total = ev.totalBytes ?? null;
+      const detail =
+        done > 0
+          ? ` (${formatBytes(done)}${total ? ` / ${formatBytes(total)}` : ""})`
+          : "";
+      return {
+        stage: "startup",
+        message: `VM startup phase: ${phase}${detail}`,
+        ...(done > 0 ? { completedBytes: done } : {}),
+        ...(total !== null ? { totalBytes: total } : {}),
+      };
+    }
+    default:
+      return { stage: "startup", message: `Progress: ${ev.kind}` };
+  }
+}
+
 /**
  * Probes the optional `@microsandbox/local` N-API addon by actually instantiating
- * `LocalContext` (which forces the native `.node` binding to load) and checking
- * whether the local `msb` + `libkrunfw` hypervisor runtime is installed.
+ * `LocalContext` (which forces the native `.node` binding to load) and resolving
+ * the installed local `msb` + `libkrunfw` runtime path and embedded version.
  */
 export async function probeMicrosandboxNative(
   loadModule: () => Promise<MicrosandboxLocalModule> = defaultLoadLocalModule,
@@ -118,6 +266,23 @@ export async function probeMicrosandboxNative(
       typeof mod.isRuntimeInstalled === "function"
         ? Boolean(mod.isRuntimeInstalled())
         : false;
+    let msbPath: string | undefined;
+    let runtimeOrigin: string | undefined;
+    let runtimeVersion: string | null | undefined;
+    if (runtimeInstalled && typeof mod.resolveRuntime === "function") {
+      try {
+        const resolved = mod.resolveRuntime();
+        msbPath = resolved.msbPath;
+        runtimeOrigin = resolved.origin;
+        if (typeof mod.resolveRuntimeVersion === "function") {
+          runtimeVersion = await mod
+            .resolveRuntimeVersion(resolved.msbPath)
+            .catch(() => null);
+        }
+      } catch {
+        // Keep probe non-throwing if runtime resolution reports a partial install.
+      }
+    }
     return {
       available: true,
       runtime,
@@ -126,6 +291,9 @@ export async function probeMicrosandboxNative(
       hasSandboxApi:
         typeof mod.Sandbox === "function" || typeof mod.Sandbox === "object",
       runtimeInstalled,
+      ...(msbPath ? { msbPath } : {}),
+      ...(runtimeOrigin ? { runtimeOrigin } : {}),
+      ...(runtimeVersion !== undefined ? { runtimeVersion } : {}),
     };
   } catch (err) {
     return {
@@ -155,6 +323,8 @@ export interface MicrosandboxLocalProviderOptions {
   deploymentProfile?: "single-tenant" | "multi-tenant";
   /** Automatically download/install msb + libkrunfw if missing (defaults to false). */
   autoInstallRuntime?: boolean;
+  /** Optional VM runtime log level ("trace" | "debug" | "info" | "warn" | "error"). */
+  logLevel?: "trace" | "debug" | "info" | "warn" | "error";
   /** Dependency-injection seam for deterministic unit testing without KVM/Hypervisor.framework. */
   loadModule?: () => Promise<MicrosandboxLocalModule>;
 }
@@ -171,8 +341,9 @@ interface TrackedLocalSandbox {
  * (Apple Silicon Hypervisor.framework on macOS, `/dev/kvm` on Linux).
  *
  * Uses `LocalContext` explicitly so ambient `MSB_API_KEY` credentials can never
- * silently redirect local sessions to Managed Cloud, and fails closed if the
- * native addon or local hypervisor runtime is unavailable.
+ * silently redirect local sessions to Managed Cloud, streams real-time image
+ * pull and VM activation progress, and fails closed if the native addon or
+ * local hypervisor runtime is unavailable.
  */
 export class MicrosandboxLocalProvider implements SandboxProvider {
   readonly kind = "microsandbox-local";
@@ -183,6 +354,7 @@ export class MicrosandboxLocalProvider implements SandboxProvider {
   private readonly configPath?: string;
   private readonly deploymentProfile: "single-tenant" | "multi-tenant";
   private readonly autoInstallRuntime: boolean;
+  private readonly logLevel?: "trace" | "debug" | "info" | "warn" | "error";
   private readonly loadModule: () => Promise<MicrosandboxLocalModule>;
   private readonly sandboxes = new Map<string, TrackedLocalSandbox>();
 
@@ -194,6 +366,7 @@ export class MicrosandboxLocalProvider implements SandboxProvider {
     if (options.configPath) this.configPath = options.configPath;
     this.deploymentProfile = options.deploymentProfile ?? "single-tenant";
     this.autoInstallRuntime = options.autoInstallRuntime ?? false;
+    if (options.logLevel) this.logLevel = options.logLevel;
     this.loadModule = options.loadModule ?? defaultLoadLocalModule;
   }
 
@@ -201,18 +374,43 @@ export class MicrosandboxLocalProvider implements SandboxProvider {
     options: SandboxCreateOptions = {},
   ): Promise<SandboxHandle> {
     const startedAt = performance.now();
+    const emit = (event: SandboxProgressEvent) => {
+      options.onProgress?.(event);
+    };
+
     const mod = await this.loadModule();
     const runtimeConfig = this.home ? { home: this.home } : undefined;
+    const installed =
+      typeof mod.isRuntimeInstalled === "function"
+        ? mod.isRuntimeInstalled(runtimeConfig)
+        : true;
 
-    if (this.autoInstallRuntime && typeof mod.ensureRuntime === "function") {
-      await mod.ensureRuntime(runtimeConfig);
-    } else if (
-      typeof mod.isRuntimeInstalled === "function" &&
-      !mod.isRuntimeInstalled(runtimeConfig)
-    ) {
-      throw new Error(
-        "Local microsandbox runtime (msb + libkrunfw) is not installed. Install it via `msb install`, set MSB_HOME/MSB_PATH, or set SPOOKBOX_LOCAL_AUTO_INSTALL=true.",
-      );
+    if (!installed) {
+      if (this.autoInstallRuntime && typeof mod.ensureRuntime === "function") {
+        emit({
+          stage: "runtime",
+          message: "Installing local microsandbox runtime (msb + libkrunfw)...",
+        });
+        const rt = await mod.ensureRuntime(runtimeConfig);
+        emit({
+          stage: "runtime",
+          message: `Installed local runtime at ${rt.msbPath} (${rt.origin})`,
+        });
+      } else {
+        throw new Error(
+          "Local microsandbox runtime (msb + libkrunfw) is not installed. Install it via `msb install`, set MSB_HOME/MSB_PATH, or set SPOOKBOX_LOCAL_AUTO_INSTALL=true.",
+        );
+      }
+    } else if (typeof mod.resolveRuntime === "function") {
+      try {
+        const rt = mod.resolveRuntime(runtimeConfig);
+        emit({
+          stage: "runtime",
+          message: `Using local runtime at ${rt.msbPath} (${rt.origin})`,
+        });
+      } catch {
+        emit({ stage: "runtime", message: "Local runtime installed" });
+      }
     }
 
     const contextOptions: { home?: string; configPath?: string } = {};
@@ -220,12 +418,13 @@ export class MicrosandboxLocalProvider implements SandboxProvider {
     if (this.configPath) contextOptions.configPath = this.configPath;
     const context = new mod.LocalContext(contextOptions);
 
+    const image = options.image ?? this.defaultImage;
     const requestedName =
       options.name ??
       `spookbox-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     let builder = context.sandboxes
       .builder(requestedName)
-      .image(options.image ?? this.defaultImage)
+      .image(image)
       .cpus(options.vcpus ?? this.defaultVcpus)
       .memory(options.memoryMib ?? this.defaultMemoryMib)
       .ephemeral(options.ephemeral ?? true)
@@ -237,8 +436,55 @@ export class MicrosandboxLocalProvider implements SandboxProvider {
     if (options.diskSizeMib !== undefined) {
       builder = builder.rootDisk(options.diskSizeMib);
     }
+    if (this.logLevel && typeof builder.logLevel === "function") {
+      builder = builder.logLevel(this.logLevel);
+    }
 
-    const sandbox = await builder.create();
+    emit({
+      stage: "startup",
+      message: `Preparing microVM ${requestedName} (image: ${image})...`,
+    });
+
+    let sandbox: MicrosandboxSandboxLike;
+    const startWithProgress =
+      typeof builder.createWithProgress === "function"
+        ? () => builder.createWithProgress?.()
+        : typeof builder.createWithPullProgress === "function"
+          ? () => builder.createWithPullProgress?.()
+          : null;
+
+    if (startWithProgress) {
+      const creation = await startWithProgress();
+      if (!creation) {
+        sandbox = await builder.create();
+      } else {
+        const onAbort = () => {
+          creation.cancel();
+        };
+        if (options.signal?.aborted) {
+          creation.cancel();
+        } else {
+          options.signal?.addEventListener("abort", onAbort, { once: true });
+        }
+
+        const sandboxPromise = creation.awaitSandbox();
+        // Attach no-op handler so early failure while draining progress never triggers unhandledRejection.
+        sandboxPromise.catch(() => undefined);
+        try {
+          for await (const ev of creation) {
+            emit(mapCreationProgressEvent(ev));
+          }
+        } catch {
+          // Progress telemetry is best-effort; awaitSandbox() carries the authoritative result/error.
+        } finally {
+          options.signal?.removeEventListener("abort", onAbort);
+        }
+        sandbox = await sandboxPromise;
+      }
+    } else {
+      sandbox = await builder.create();
+    }
+
     const id = sandbox.id && sandbox.id.length > 0 ? sandbox.id : requestedName;
     const name = sandbox.name || requestedName;
     this.sandboxes.set(id, {
@@ -249,6 +495,10 @@ export class MicrosandboxLocalProvider implements SandboxProvider {
     });
 
     const bootMs = Math.max(0, Math.round(performance.now() - startedAt));
+    emit({
+      stage: "ready",
+      message: `microVM ${name} ready in ${bootMs}ms`,
+    });
     return {
       id,
       name,

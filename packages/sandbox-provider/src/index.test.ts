@@ -625,6 +625,104 @@ describe("MicrosandboxLocalProvider (@microsandbox/local contract)", () => {
       /Local microsandbox runtime.*not installed/i,
     );
   });
+
+  test("streams real-time image pull and VM startup progress via createWithProgress() and cancels on AbortSignal", async () => {
+    const progressLog: Array<{ stage: string; message: string }> = [];
+    let cancelCalled = false;
+
+    const fakeModule: MicrosandboxLocalModule = {
+      isRuntimeInstalled: () => true,
+      resolveRuntime: () => ({
+        msbPath: "/Users/dev/.microsandbox/msb",
+        libkrunfwPath: "/Users/dev/.microsandbox/libkrunfw.dylib",
+        origin: "home",
+      }),
+      LocalContext: class ProgressContext {
+        sandboxes = {
+          builder(name: string) {
+            const b = {
+              image: () => b,
+              cpus: () => b,
+              memory: () => b,
+              rootDisk: () => b,
+              ephemeral: () => b,
+              maxDurationSeconds: () => b,
+              idleTimeoutSeconds: () => b,
+              deploymentProfile: () => b,
+              replace: () => b,
+              async create() {
+                throw new Error(
+                  "should use createWithProgress() when available",
+                );
+              },
+              async createWithProgress() {
+                return {
+                  cancel() {
+                    cancelCalled = true;
+                  },
+                  async *[Symbol.asyncIterator]() {
+                    yield { kind: "resolving", reference: "alpine:latest" };
+                    yield {
+                      kind: "layerDownloadProgress",
+                      layerIndex: 0,
+                      downloadedBytes: 1024 * 1024,
+                      totalBytes: 2 * 1024 * 1024,
+                    };
+                    yield { kind: "stitchWritingVmdk" };
+                    yield { kind: "startup", phase: "activating" };
+                  },
+                  async awaitSandbox() {
+                    return {
+                      id: "msb_prog_1",
+                      name,
+                      async execStreamWith() {
+                        throw new Error("unused");
+                      },
+                      async destroy() {},
+                    };
+                  },
+                };
+              },
+            };
+            return b;
+          },
+        };
+      },
+    };
+
+    const provider = new MicrosandboxLocalProvider({
+      loadModule: async () => fakeModule,
+    });
+    const ac = new AbortController();
+    const handle = await provider.createSandbox({
+      onProgress: (ev) =>
+        progressLog.push({ stage: ev.stage, message: ev.message }),
+      signal: ac.signal,
+    });
+    expect(handle.id).toBe("msb_prog_1");
+    expect(cancelCalled).toBe(false);
+    expect(progressLog.some((e) => e.stage === "runtime")).toBe(true);
+    expect(
+      progressLog.some((e) => e.stage === "image" && e.message.includes("50%")),
+    ).toBe(true);
+    expect(
+      progressLog.some(
+        (e) => e.stage === "image" && e.message.includes("VMDK"),
+      ),
+    ).toBe(true);
+    expect(
+      progressLog.some(
+        (e) => e.stage === "startup" && e.message.includes("activating"),
+      ),
+    ).toBe(true);
+    expect(progressLog[progressLog.length - 1]?.stage).toBe("ready");
+
+    // Verify pre-aborted signal calls creation.cancel().
+    const aborted = new AbortController();
+    aborted.abort();
+    await provider.createSandbox({ signal: aborted.signal });
+    expect(cancelCalled).toBe(true);
+  });
 });
 
 describe("probeMicrosandboxNative", () => {

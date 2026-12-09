@@ -2,10 +2,16 @@
 import {
   MicrosandboxLocalProvider,
   probeMicrosandboxNative,
+  type SandboxProgressEvent,
 } from "../packages/sandbox-provider/src/index.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+function formatElapsed(startedAt: number): string {
+  const ms = performance.now() - startedAt;
+  return ms >= 1000 ? `+${(ms / 1000).toFixed(1)}s` : `+${Math.round(ms)}ms`;
+}
 
 async function readUntil(
   read: () => Promise<Uint8Array | null>,
@@ -38,33 +44,114 @@ async function readUntil(
   );
 }
 
+function parseLogLevel(
+  raw: string | undefined,
+): "trace" | "debug" | "info" | "warn" | "error" | undefined {
+  if (
+    raw === "trace" ||
+    raw === "debug" ||
+    raw === "info" ||
+    raw === "warn" ||
+    raw === "error"
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
 async function main(): Promise<void> {
+  const startedAt = performance.now();
+  const log = (msg: string) => {
+    process.stdout.write(`[${formatElapsed(startedAt)}] ${msg}\n`);
+  };
+
   const probe = await probeMicrosandboxNative();
-  process.stdout.write(
-    `Local @microsandbox/local probe: ${JSON.stringify(probe)}\n`,
-  );
+  log(`Local @microsandbox/local probe: ${JSON.stringify(probe)}`);
   if (!probe.available) {
     throw new Error(
       `Native @microsandbox/local addon failed to load: ${probe.error ?? "unknown error"}`,
     );
   }
+  if (
+    probe.runtimeInstalled &&
+    probe.runtimeVersion &&
+    probe.runtimeVersion !== "0.8.3"
+  ) {
+    log(
+      `WARNING: resolved msb runtime version (${probe.runtimeVersion}) differs from SDK 0.8.3 (${probe.msbPath ?? "unknown path"})`,
+    );
+  }
 
+  const logLevel = parseLogLevel(process.env.SPOOKBOX_LOCAL_LOG_LEVEL);
   const provider = new MicrosandboxLocalProvider({
     defaultImage: process.env.SPOOKBOX_LOCAL_IMAGE ?? "alpine:latest",
     ...(process.env.MSB_HOME ? { home: process.env.MSB_HOME } : {}),
     autoInstallRuntime: process.env.SPOOKBOX_LOCAL_AUTO_INSTALL === "true",
+    ...(logLevel ? { logLevel } : {}),
   });
 
-  const sandbox = await provider.createSandbox({
-    ephemeral: true,
-    maxDurationSecs: 300,
-    idleTimeoutSecs: 180,
-  });
-  process.stdout.write(
-    `Created ephemeral local microVM ${sandbox.id} (${sandbox.name}) in ${sandbox.bootMs}ms\n`,
+  const bootTimeoutMs = Number.parseInt(
+    process.env.SPOOKBOX_LOCAL_BOOT_TIMEOUT_MS ?? "120000",
+    10,
+  );
+  const abortController = new AbortController();
+  const onSigint = () => {
+    log("SIGINT received — cancelling local microVM creation...");
+    abortController.abort();
+  };
+  process.once("SIGINT", onSigint);
+
+  let lastProgressAt = performance.now();
+  let lastByteLogAt = 0;
+  let lastStatus = "initializing";
+  const onProgress = (event: SandboxProgressEvent) => {
+    const now = performance.now();
+    lastProgressAt = now;
+    lastStatus = `${event.stage}: ${event.message}`;
+    // Throttle high-frequency byte progress lines to 4/sec while always printing phase changes.
+    if (event.completedBytes !== undefined && now - lastByteLogAt < 250) {
+      return;
+    }
+    if (event.completedBytes !== undefined) {
+      lastByteLogAt = now;
+    }
+    log(`${event.stage}: ${event.message}`);
+  };
+
+  const heartbeat = setInterval(() => {
+    if (performance.now() - lastProgressAt >= 4_500) {
+      log(
+        `still working (last: ${lastStatus}; set SPOOKBOX_LOCAL_LOG_LEVEL=debug for VM runtime logs)...`,
+      );
+    }
+  }, 5_000);
+  const bootTimer = setTimeout(() => {
+    log(
+      `Timed out after ${bootTimeoutMs}ms waiting for local microVM creation (last: ${lastStatus}); cancelling...`,
+    );
+    abortController.abort();
+  }, bootTimeoutMs);
+
+  let sandbox: Awaited<ReturnType<typeof provider.createSandbox>>;
+  try {
+    sandbox = await provider.createSandbox({
+      ephemeral: true,
+      maxDurationSecs: 300,
+      idleTimeoutSecs: 180,
+      onProgress,
+      signal: abortController.signal,
+    });
+  } finally {
+    clearInterval(heartbeat);
+    clearTimeout(bootTimer);
+    process.off("SIGINT", onSigint);
+  }
+  log(
+    `Created ephemeral local microVM ${sandbox.id} (${sandbox.name}) in ${sandbox.bootMs}ms`,
   );
 
   try {
+    log("Opening interactive /bin/sh PTY (80x24)...");
     const pty = await provider.openPty(sandbox.id, {
       command: "/bin/sh",
       cols: 80,
@@ -78,9 +165,7 @@ async function main(): Promise<void> {
         () => pty.read(),
         (s) => s.includes("LOCAL_VM_UTF8_héllo_🦀") && s.includes("24 80"),
       );
-      process.stdout.write(
-        "1. Interactive local microVM PTY echo + UTF-8 + initial size: PASS\n",
-      );
+      log("1. Interactive local microVM PTY echo + UTF-8 + initial size: PASS");
 
       await pty.resize(132, 43);
       await pty.writeStdin(encoder.encode("stty size\n"));
@@ -88,7 +173,7 @@ async function main(): Promise<void> {
         () => pty.read(),
         (s) => s.includes("43 132"),
       );
-      process.stdout.write("2. Live SIGWINCH resize (132x43): PASS\n");
+      log("2. Live SIGWINCH resize (132x43): PASS");
 
       await pty.writeStdin(
         encoder.encode("printf 'WAIT_%s\\n' SIG; sleep 30; echo NOPE\n"),
@@ -103,7 +188,7 @@ async function main(): Promise<void> {
         () => pty.read(),
         (s) => s.includes("SIG_OK"),
       );
-      process.stdout.write("3. SIGINT signal delivery: PASS\n");
+      log("3. SIGINT signal delivery: PASS");
 
       const floodStart = performance.now();
       await pty.writeStdin(
@@ -124,8 +209,8 @@ async function main(): Promise<void> {
       if (!tail.includes("FLOOD_DONE") || floodBytes < 3_000_000) {
         throw new Error(`Local microVM flood incomplete: bytes=${floodBytes}`);
       }
-      process.stdout.write(
-        `4. Flood 200k lines: PASS (${floodBytes} bytes in ${Math.round(performance.now() - floodStart)}ms)\n`,
+      log(
+        `4. Flood 200k lines: PASS (${floodBytes} bytes in ${Math.round(performance.now() - floodStart)}ms)`,
       );
 
       await pty.writeStdin(encoder.encode("exit 0\n"));
@@ -148,13 +233,13 @@ async function main(): Promise<void> {
         if (chunk === null) break;
       }
       const code = await pty.exited;
-      process.stdout.write(`5. Clean exit: PASS (code=${code})\n`);
+      log(`5. Clean exit: PASS (code=${code})`);
     } finally {
       await pty.close();
     }
   } finally {
     await provider.stopAndRemove(sandbox.id);
-    process.stdout.write(`Destroyed ephemeral local microVM ${sandbox.id}\n`);
+    log(`Destroyed ephemeral local microVM ${sandbox.id}`);
   }
 }
 

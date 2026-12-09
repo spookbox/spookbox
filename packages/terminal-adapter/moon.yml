@@ -1,0 +1,43 @@
+$schema: "https://moonrepo.dev/schemas/project.json"
+
+id: "terminal-adapter"
+layer: "library"
+language: "typescript"
+stack: "frontend"
+
+fileGroups:
+  sources:
+    - "src/**/*.ts"
+    - "!src/**/*.test.ts"
+  tests:
+    - "src/**/*.test.ts"
+  configs:
+    - "package.json"
+    - "tsconfig.json"
+    - "/tsconfig.base.json"
+
+tasks:
+  typecheck:
+    command: "bun run typecheck"
+    inputs:
+      - "@group(sources)"
+      - "@group(tests)"
+      - "@group(configs)"
+    toolchain: "system"
+
+  test:
+    command: "bun run test"
+    inputs:
+      - "@group(sources)"
+      - "@group(tests)"
+      - "@group(configs)"
+    toolchain: "system"
+
+  build:
+    command: "bun run build"
+    inputs:
+      - "@group(sources)"
+      - "@group(configs)"
+    outputs:
+      - "dist"
+    toolchain: "system"

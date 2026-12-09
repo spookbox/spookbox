@@ -10,5 +10,8 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun test",
     "build": "bun build src/index.ts --outdir dist --target browser --format esm"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }

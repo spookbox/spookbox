@@ -1,0 +1,23 @@
+{
+  "name": "@spookbox/sandbox-provider",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "bun test",
+    "build": "bun build src/index.ts --outdir dist --target bun --format esm --external @microsandbox/local"
+  },
+  "dependencies": {
+    "@microsandbox/agent-client": "0.8.3",
+    "@microsandbox/protocol-client": "0.8.3",
+    "@microsandbox/types": "0.8.3",
+    "@spookbox/protocol": "workspace:*"
+  },
+  "optionalDependencies": {
+    "@microsandbox/local": "0.8.3"
+  }
+}

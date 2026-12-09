@@ -1,0 +1,47 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: spookbox-gateway
+  annotations:
+    run.googleapis.com/ingress: internal-and-cloud-load-balancing
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/sessionAffinity: "true"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 3600
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT_ID/spookbox/gateway:0.1.0
+          ports:
+            - containerPort: 8787
+          env:
+            - name: SPOOKBOX_MODE
+              value: cloud
+            - name: SPOOKBOX_PORT
+              value: "8787"
+            - name: SPOOKBOX_SECURE_COOKIES
+              value: "true"
+            - name: SPOOKBOX_ALLOWED_HOSTS
+              value: "spookbox.example.com,127.0.0.1:8787"
+            - name: SPOOKBOX_ALLOWED_ORIGINS
+              value: "https://spookbox.example.com"
+            - name: MSB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: latest
+                  name: spookbox-msb-api-key
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL

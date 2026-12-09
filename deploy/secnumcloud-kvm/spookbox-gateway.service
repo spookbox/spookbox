@@ -1,0 +1,33 @@
+[Unit]
+Description=Spookbox Self-Hosted KVM Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spookbox
+Group=spookbox
+SupplementaryGroups=kvm
+WorkingDirectory=/opt/spookbox
+EnvironmentFile=/etc/spookbox/gateway.env
+ExecStart=/usr/local/bin/bun /opt/spookbox/gateway/cli.js serve --mode self-hosted
+Restart=on-failure
+RestartSec=5s
+
+# ANSSI-BP-028 R65/R66 systemd service hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/spookbox
+
+[Install]
+WantedBy=multi-user.target

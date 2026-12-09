@@ -1,0 +1,4 @@
+{
+  "deployment_profile": "multi-tenant",
+  "strict_host_files": true
+}

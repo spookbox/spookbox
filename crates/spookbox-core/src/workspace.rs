@@ -881,14 +881,22 @@ pub fn apply_workspace_changes(
         .iter()
         .filter(|e| e.kind == WorkspaceFileChangeKind::Deleted)
     {
-        if remove_file_nofollow(&root_dir, &entry.path)? {
+        let expected = if force_overwrite {
+            ExpectedHostState::Any
+        } else {
+            ExpectedHostState::MatchesBaseline {
+                sha256: entry.baseline_sha256.as_deref(),
+                mode: entry.baseline_mode,
+            }
+        };
+        if remove_file_nofollow(&root_dir, &entry.path, expected)? {
             applied_paths.push(entry.path.clone());
         }
         prune_empty_ancestor_dirs_nofollow(&root_dir, &entry.path, &added_paths)?;
     }
 
     // Phase 2b: Apply additions and modifications atomically within component-wise
-    // O_NOFOLLOW parent handles.
+    // O_NOFOLLOW parent handles, revalidating host state at the mutation boundary in Safe mode.
     for entry in diff
         .entries
         .iter()
@@ -897,18 +905,37 @@ pub fn apply_workspace_changes(
         let Some(guest) = guest_files.get(&entry.path) else {
             continue;
         };
-        if matches!(
-            inspect_host_target_nofollow(&root_dir, &entry.path)?,
-            HostTargetState::Directory
-        ) {
+        if (force_overwrite || entry.kind == WorkspaceFileChangeKind::Added)
+            && matches!(
+                inspect_host_target_nofollow(&root_dir, &entry.path)?,
+                HostTargetState::Directory
+            )
+        {
             remove_dir_tree_nofollow(&root_dir, &entry.path, force_overwrite)?;
         }
+        let expected = if force_overwrite {
+            ExpectedHostState::Any
+        } else {
+            match entry.kind {
+                WorkspaceFileChangeKind::Added => ExpectedHostState::MissingOrMatches {
+                    sha256: entry.guest_sha256.as_deref(),
+                    mode: entry.guest_mode,
+                },
+                WorkspaceFileChangeKind::Modified | WorkspaceFileChangeKind::Deleted => {
+                    ExpectedHostState::MatchesBaseline {
+                        sha256: entry.baseline_sha256.as_deref(),
+                        mode: entry.baseline_mode,
+                    }
+                }
+            }
+        };
         write_confined_atomic(
             &root_dir,
             &entry.path,
             &guest.bytes,
             guest.mode,
             force_overwrite,
+            expected,
         )?;
         applied_paths.push(entry.path.clone());
     }
@@ -939,6 +966,54 @@ enum HostTargetState {
     File { sha256: String, mode: u32 },
     Directory,
     BlockedByFile,
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedHostState<'a> {
+    /// Force mode: overwrite any non-symlink regular file without checking content/mode.
+    Any,
+    /// Safe mode for Added files: target must be missing or already match guest content and mode.
+    MissingOrMatches {
+        sha256: Option<&'a str>,
+        mode: Option<u32>,
+    },
+    /// Safe mode for Modified/Deleted files: target must still match baseline digest and mode.
+    MatchesBaseline {
+        sha256: Option<&'a str>,
+        mode: Option<u32>,
+    },
+}
+
+impl ExpectedHostState<'_> {
+    fn matches_state(&self, state: &HostTargetState) -> bool {
+        match (self, state) {
+            (Self::Any, HostTargetState::Missing | HostTargetState::File { .. }) => true,
+            (Self::Any, HostTargetState::Directory | HostTargetState::BlockedByFile) => false,
+            (Self::MissingOrMatches { .. }, HostTargetState::Missing) => true,
+            (
+                Self::MissingOrMatches { sha256, mode },
+                HostTargetState::File {
+                    sha256: cur_sha,
+                    mode: cur_mode,
+                },
+            ) => *sha256 == Some(cur_sha.as_str()) && *mode == Some(*cur_mode),
+            (Self::MissingOrMatches { .. }, _) => false,
+            (
+                Self::MatchesBaseline { sha256, mode },
+                HostTargetState::File {
+                    sha256: cur_sha,
+                    mode: cur_mode,
+                },
+            ) => match (*sha256, *mode) {
+                (Some(base_sha), Some(base_mode)) => {
+                    base_sha == cur_sha.as_str() && base_mode == *cur_mode
+                }
+                (Some(base_sha), None) => base_sha == cur_sha.as_str(),
+                (None, _) => false,
+            },
+            (Self::MatchesBaseline { .. }, _) => false,
+        }
+    }
 }
 
 enum DirOpenOutcome {
@@ -1114,7 +1189,14 @@ fn inspect_host_target_nofollow(
         },
         None => (root_dir.try_clone()?, rel_path),
     };
+    inspect_leaf_in_dir_nofollow(&parent_dir, leaf, rel_path)
+}
 
+fn inspect_leaf_in_dir_nofollow(
+    parent_dir: &Dir,
+    leaf: &str,
+    rel_path: &str,
+) -> Result<HostTargetState, CoreError> {
     match parent_dir.symlink_metadata(leaf) {
         Ok(meta) => {
             if meta.is_symlink() {
@@ -1149,7 +1231,7 @@ fn inspect_host_target_nofollow(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(HostTargetState::Missing);
         }
-        Err(err) if is_symlink_io_error(&parent_dir, leaf, &err) => {
+        Err(err) if is_symlink_io_error(parent_dir, leaf, &err) => {
             return Err(CoreError::WorkspaceSecurity(format!(
                 "symlink target rejected during apply: {rel_path}"
             )));
@@ -1257,6 +1339,10 @@ fn remove_dir_tree_recursive(
             remove_dir_tree_recursive(&dir, name, &child_rel, allow_files)?;
         } else if meta.is_file() && allow_files {
             dir.remove_file(name)?;
+        } else if meta.is_file() {
+            return Err(CoreError::WorkspaceConflict {
+                conflicts: vec![child_rel],
+            });
         } else {
             return Err(CoreError::WorkspaceSecurity(format!(
                 "unexpected entry remaining inside replaced directory: {child_rel}"
@@ -1274,6 +1360,7 @@ fn remove_dir_tree_recursive(
 fn create_dir_all_nofollow(
     root_dir: &Dir,
     rel_dir: &str,
+    target_rel_path: &str,
     force_replace_file: bool,
 ) -> Result<Dir, CoreError> {
     if rel_dir.is_empty() {
@@ -1307,10 +1394,9 @@ fn create_dir_all_nofollow(
                 }
             }
             DirOpenOutcome::NotADirectory => {
-                return Err(CoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotADirectory,
-                    format!("ancestor component '{segment}' is not a directory"),
-                )));
+                return Err(CoreError::WorkspaceConflict {
+                    conflicts: vec![target_rel_path.to_owned()],
+                });
             }
             DirOpenOutcome::NotFound => {
                 return Err(CoreError::WorkspaceSecurity(format!(
@@ -1322,28 +1408,60 @@ fn create_dir_all_nofollow(
     Ok(current)
 }
 
-fn remove_file_nofollow(root_dir: &Dir, rel_path: &str) -> Result<bool, CoreError> {
+fn remove_file_nofollow(
+    root_dir: &Dir,
+    rel_path: &str,
+    expected: ExpectedHostState<'_>,
+) -> Result<bool, CoreError> {
     let (parent_dir, leaf) = match rel_path.rsplit_once('/') {
         Some((parent, name)) => match open_dir_path_nofollow(root_dir, parent)? {
             DirOpenOutcome::Opened(dir) => (dir, name),
-            DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => return Ok(false),
+            DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => {
+                return if matches!(expected, ExpectedHostState::Any) {
+                    Ok(false)
+                } else {
+                    Err(CoreError::WorkspaceConflict {
+                        conflicts: vec![rel_path.to_owned()],
+                    })
+                };
+            }
         },
         None => (root_dir.try_clone()?, rel_path),
     };
-    match parent_dir.symlink_metadata(leaf) {
-        Ok(meta) if meta.is_symlink() => {
-            return Err(CoreError::WorkspaceSecurity(format!(
-                "refusing to delete symlink target: {rel_path}"
-            )));
+
+    if matches!(expected, ExpectedHostState::Any) {
+        match parent_dir.symlink_metadata(leaf) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(CoreError::WorkspaceSecurity(format!(
+                    "refusing to delete symlink target: {rel_path}"
+                )));
+            }
+            Ok(meta) if meta.is_dir() => return Ok(false),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(CoreError::Io(err)),
         }
-        Ok(meta) if meta.is_dir() => return Ok(false),
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(CoreError::Io(err)),
+    } else {
+        // Revalidate content and mode immediately before deleting in Safe mode.
+        let current_state = inspect_leaf_in_dir_nofollow(&parent_dir, leaf, rel_path)?;
+        if !expected.matches_state(&current_state) {
+            return Err(CoreError::WorkspaceConflict {
+                conflicts: vec![rel_path.to_owned()],
+            });
+        }
     }
+
     match parent_dir.remove_file(leaf) {
         Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if matches!(expected, ExpectedHostState::Any) {
+                Ok(false)
+            } else {
+                Err(CoreError::WorkspaceConflict {
+                    conflicts: vec![rel_path.to_owned()],
+                })
+            }
+        }
         Err(err) => Err(CoreError::Io(err)),
     }
 }
@@ -1387,10 +1505,11 @@ fn write_confined_atomic(
     bytes: &[u8],
     mode: u32,
     force_replace_ancestor_file: bool,
+    expected: ExpectedHostState<'_>,
 ) -> Result<(), CoreError> {
     let (parent_dir, leaf) = match rel_path.rsplit_once('/') {
         Some((parent, name)) => (
-            create_dir_all_nofollow(root_dir, parent, force_replace_ancestor_file)?,
+            create_dir_all_nofollow(root_dir, parent, rel_path, force_replace_ancestor_file)?,
             name,
         ),
         None => (root_dir.try_clone()?, rel_path),
@@ -1424,19 +1543,46 @@ fn write_confined_atomic(
     }
     drop(file);
 
-    // Re-check final target in the opened parent dir is not a symlink before atomic rename.
-    match parent_dir.symlink_metadata(leaf) {
-        Ok(meta) if meta.is_symlink() => {
-            let _ = parent_dir.remove_file(&tmp_name);
-            return Err(CoreError::WorkspaceSecurity(format!(
-                "refusing to overwrite symlink target: {rel_path}"
-            )));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+    // Revalidate the target inside the opened parent handle right at the mutation boundary:
+    // always reject symlinks/non-regular files, and in Safe mode confirm host content and mode
+    // still match the expected baseline (or missing/identical state for Added files).
+    let current_state = match inspect_leaf_in_dir_nofollow(&parent_dir, leaf, rel_path) {
+        Ok(state) => state,
         Err(err) => {
             let _ = parent_dir.remove_file(&tmp_name);
-            return Err(CoreError::Io(err));
+            return Err(err);
+        }
+    };
+    if !expected.matches_state(&current_state) {
+        let _ = parent_dir.remove_file(&tmp_name);
+        return Err(CoreError::WorkspaceConflict {
+            conflicts: vec![rel_path.to_owned()],
+        });
+    }
+
+    // For brand-new files in Safe mode, link atomically so concurrent creation fails with AlreadyExists
+    // instead of silently overwriting the new host file.
+    if matches!(expected, ExpectedHostState::MissingOrMatches { .. })
+        && matches!(current_state, HostTargetState::Missing)
+    {
+        match parent_dir.hard_link(&tmp_name, &parent_dir, leaf) {
+            Ok(()) => {
+                let _ = parent_dir.remove_file(&tmp_name);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = parent_dir.remove_file(&tmp_name);
+                return Err(CoreError::WorkspaceConflict {
+                    conflicts: vec![rel_path.to_owned()],
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                // Fall back to rename on filesystems that do not support hard links.
+            }
+            Err(err) => {
+                let _ = parent_dir.remove_file(&tmp_name);
+                return Err(CoreError::Io(err));
+            }
         }
     }
 
@@ -1996,6 +2142,163 @@ mod tests {
                 .ok()
                 .as_deref(),
             Some("child under blocker\n")
+        );
+    }
+
+    #[test]
+    fn rejects_concurrent_host_changes_at_mutation_boundary_in_safe_mode() {
+        let dir = match TempDir::new() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let root = dir.path();
+        assert!(fs::write(root.join("app.rs"), "concurrent host edit\n").is_ok());
+        assert!(fs::write(root.join("added.rs"), "concurrent host create\n").is_ok());
+        assert!(fs::write(root.join("drop.rs"), "concurrent edit before delete\n").is_ok());
+        assert!(fs::create_dir_all(root.join("became_dir")).is_ok());
+
+        let root_dir = match Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
+            Ok(d) => d,
+            Err(err) => panic!("open dir failed: {err}"),
+        };
+        let stale_sha = sha256_hex(b"baseline content\n");
+        let guest_added_sha = sha256_hex(b"guest added\n");
+
+        // 1. Concurrent content change before Modified atomic write fails closed with WorkspaceConflict.
+        let mod_err = write_confined_atomic(
+            &root_dir,
+            "app.rs",
+            b"guest version\n",
+            0o644,
+            false,
+            ExpectedHostState::MatchesBaseline {
+                sha256: Some(stale_sha.as_str()),
+                mode: Some(0o644),
+            },
+        );
+        assert!(matches!(
+            mod_err,
+            Err(CoreError::WorkspaceConflict { ref conflicts }) if conflicts == &vec!["app.rs".to_owned()]
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("app.rs")).ok().as_deref(),
+            Some("concurrent host edit\n")
+        );
+
+        // 2. Concurrent file creation before Added atomic write fails closed with WorkspaceConflict.
+        let add_err = write_confined_atomic(
+            &root_dir,
+            "added.rs",
+            b"guest added\n",
+            0o644,
+            false,
+            ExpectedHostState::MissingOrMatches {
+                sha256: Some(guest_added_sha.as_str()),
+                mode: Some(0o644),
+            },
+        );
+        assert!(matches!(
+            add_err,
+            Err(CoreError::WorkspaceConflict { ref conflicts }) if conflicts == &vec!["added.rs".to_owned()]
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("added.rs")).ok().as_deref(),
+            Some("concurrent host create\n")
+        );
+
+        // 3. Concurrent edit before Deleted removal fails closed without deleting the host file.
+        let del_err = remove_file_nofollow(
+            &root_dir,
+            "drop.rs",
+            ExpectedHostState::MatchesBaseline {
+                sha256: Some(stale_sha.as_str()),
+                mode: Some(0o644),
+            },
+        );
+        assert!(matches!(
+            del_err,
+            Err(CoreError::WorkspaceConflict { ref conflicts }) if conflicts == &vec!["drop.rs".to_owned()]
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("drop.rs")).ok().as_deref(),
+            Some("concurrent edit before delete\n")
+        );
+
+        // 4. Concurrent replacement of a file with a directory fails closed on Modified.
+        let dir_err = write_confined_atomic(
+            &root_dir,
+            "became_dir",
+            b"guest edit\n",
+            0o644,
+            false,
+            ExpectedHostState::MatchesBaseline {
+                sha256: Some(stale_sha.as_str()),
+                mode: Some(0o644),
+            },
+        );
+        assert!(matches!(
+            dir_err,
+            Err(CoreError::WorkspaceConflict { ref conflicts }) if conflicts == &vec!["became_dir".to_owned()]
+        ));
+        assert!(root.join("became_dir").is_dir());
+
+        // 5. Concurrent mode-only drift on Unix fails closed before overwrite.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script_bytes = b"#!/bin/sh\necho hi\n";
+            let script_sha = sha256_hex(script_bytes);
+            assert!(fs::write(root.join("script.sh"), script_bytes).is_ok());
+            assert!(
+                fs::set_permissions(root.join("script.sh"), fs::Permissions::from_mode(0o755))
+                    .is_ok()
+            );
+            let mode_err = write_confined_atomic(
+                &root_dir,
+                "script.sh",
+                b"#!/bin/sh\necho guest\n",
+                0o644,
+                false,
+                ExpectedHostState::MatchesBaseline {
+                    sha256: Some(script_sha.as_str()),
+                    mode: Some(0o644),
+                },
+            );
+            assert!(matches!(
+                mode_err,
+                Err(CoreError::WorkspaceConflict { ref conflicts }) if conflicts == &vec!["script.sh".to_owned()]
+            ));
+            assert_eq!(
+                fs::read_to_string(root.join("script.sh")).ok().as_deref(),
+                Some("#!/bin/sh\necho hi\n")
+            );
+        }
+
+        // Verify no leftover temporary files remain after rejected writes.
+        let leftovers: Vec<String> = fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(".spookbox-apply-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // 6. Force mode (ExpectedHostState::Any) still overwrites regular files cleanly.
+        assert!(
+            write_confined_atomic(
+                &root_dir,
+                "app.rs",
+                b"forced version\n",
+                0o644,
+                true,
+                ExpectedHostState::Any,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("app.rs")).ok().as_deref(),
+            Some("forced version\n")
         );
     }
 }

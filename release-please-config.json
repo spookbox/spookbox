@@ -15,6 +15,11 @@
           "jsonpath": "$.workspace.package.version"
         },
         {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(!@.source)].version"
+        },
+        {
           "type": "json",
           "path": "package.json",
           "jsonpath": "$.version"

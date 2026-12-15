@@ -46,7 +46,7 @@ Copy `.env.example` to `.env` for local runs. Never commit `.env` files, keys, o
   - `quality.yml` (`Lint, typecheck, test, and build`): Rust fmt/clippy/test, WASM protocol build, `cargo-deny`, CI helper unit tests, Biome lint/format, and Moon v2 typecheck/test/build.
   - `gitleaks.yml` (`Scan for leaked secrets`): full-history open-source Gitleaks CLI scan (`v8.30.1`, SHA-256 verified).
   - `osv-scanner.yml` (`scan-pr / osv-scan` + weekly/push SARIF): multi-ecosystem vulnerability scanning across `Cargo.lock` and `bun.lock`.
-  - `release-please.yml`: pre-1.0 SemVer release automation (`0.0.0` → `0.1.0` initial release, `default` versioning with `bump-minor-pre-major: true`, `always-update: true`) signed via GitHub App installation tokens (`RELEASE_PLEASE_APP_CLIENT_ID` / `RELEASE_PLEASE_APP_PRIVATE_KEY`).
+  - `release-please.yml`: pre-1.0 SemVer release automation (`0.0.0` → `0.1.0` initial release, `default` versioning with `bump-minor-pre-major: true`, `always-update: true`) signed via GitHub App installation tokens (`RELEASE_PLEASE_APP_CLIENT_ID` var / `RELEASE_PLEASE_APP_PRIVATE_KEY` secret).
 
 ## Repository Structure
 

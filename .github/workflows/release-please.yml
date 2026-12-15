@@ -26,12 +26,12 @@ jobs:
       - name: Guard stale runs and missing GitHub App credentials
         id: guard
         env:
-          APP_CLIENT_ID: ${{ secrets.RELEASE_PLEASE_APP_CLIENT_ID }}
+          APP_CLIENT_ID: ${{ vars.RELEASE_PLEASE_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           if [ -z "$APP_CLIENT_ID" ] || [ -z "$APP_PRIVATE_KEY" ]; then
-            echo "Skipping release-please: RELEASE_PLEASE_APP_CLIENT_ID or RELEASE_PLEASE_APP_PRIVATE_KEY is not configured."
+            echo "Skipping release-please: RELEASE_PLEASE_APP_CLIENT_ID var or RELEASE_PLEASE_APP_PRIVATE_KEY secret is not configured."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -48,7 +48,7 @@ jobs:
         if: steps.guard.outputs.should_run == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ secrets.RELEASE_PLEASE_APP_CLIENT_ID }}
+          client-id: ${{ vars.RELEASE_PLEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-issues: write

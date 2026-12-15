@@ -749,12 +749,11 @@ impl SessionHub {
 
             let snap = guard.replay.snapshot();
             let mut outcome = DrainOutcome::Idle;
-            if !snap.bytes.is_empty() {
-                if let Ok(o) =
+            if !snap.bytes.is_empty()
+                && let Ok(o) =
                     client.enqueue_output(&snap.bytes, self.config.client_max_pending_bytes)
-                {
-                    outcome = o;
-                }
+            {
+                outcome = o;
             }
 
             if let Some(code) = guard.exit_code {
@@ -1376,9 +1375,8 @@ mod tests {
         // Now drain the client stream: must observe Output("final-line\n"), Exit(42), and then None!
         let mut saw_output = Vec::new();
         let mut saw_exit = None;
-        let mut saw_eof = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
+        let saw_eof = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(remaining, client.rx.recv()).await {
                 Ok(Some(Frame::Output(bytes))) => saw_output.extend_from_slice(&bytes),
@@ -1387,12 +1385,11 @@ mod tests {
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    saw_eof = true;
-                    break;
+                    break true;
                 }
                 Err(_) => panic!("timed out waiting for Exit/EOF after full channel"),
             }
-        }
+        };
 
         assert_eq!(saw_output, b"final-line\n");
         assert_eq!(saw_exit, Some(42));

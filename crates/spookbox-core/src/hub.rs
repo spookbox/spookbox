@@ -262,6 +262,7 @@ struct SessionState {
     status: SessionStatus,
     created_at: String,
     exit_code: Option<i32>,
+    terminal_message: Option<ControlMessage>,
     last_dims: (u16, u16),
     pty_control: Option<Arc<dyn PtyControl>>,
     replay: Box<dyn TerminalReplay>,
@@ -613,6 +614,7 @@ impl SessionHub {
             status: SessionStatus::Running,
             created_at: Timestamp::now().to_string(),
             exit_code: None,
+            terminal_message: None,
             last_dims: (launch.cols, launch.rows),
             pty_control: Some(spawned.control),
             replay: Box::new(RingBufferReplay::new(self.config.replay_capacity_bytes)),
@@ -756,11 +758,8 @@ impl SessionHub {
                 outcome = o;
             }
 
-            if let Some(code) = guard.exit_code {
-                outcome = client.queue_terminal(ControlMessage::Exit {
-                    code: Some(code),
-                    signal: None,
-                });
+            if let Some(terminal_msg) = guard.terminal_message.clone() {
+                outcome = client.queue_terminal(terminal_msg);
             }
 
             let nudge = if snap.request_sigwinch && guard.status == SessionStatus::Running {
@@ -938,24 +937,44 @@ fn spawn_pty_fanout_task(
                     guard.status = SessionStatus::Stopped;
                     guard.exit_code = code;
                     guard.pty_control = None;
-                    deliver_terminal(&session, &mut guard, ControlMessage::Exit { code, signal });
+                    let terminal_msg = ControlMessage::Exit { code, signal };
+                    guard.terminal_message = Some(terminal_msg.clone());
+                    deliver_terminal(&session, &mut guard, terminal_msg);
                     break;
                 }
                 SandboxPtyEvent::Error(msg) => {
                     let mut guard = session.lock().await;
                     guard.status = SessionStatus::Failed;
                     guard.pty_control = None;
-                    deliver_terminal(
-                        &session,
-                        &mut guard,
-                        ControlMessage::Error {
-                            code: "pty_error".to_owned(),
-                            message: msg,
-                        },
-                    );
+                    let terminal_msg = ControlMessage::Error {
+                        code: "pty_error".to_owned(),
+                        message: msg,
+                    };
+                    guard.terminal_message = Some(terminal_msg.clone());
+                    deliver_terminal(&session, &mut guard, terminal_msg);
                     break;
                 }
             }
+        }
+        // If the backend closed the event channel without an explicit Exited or Error event,
+        // flush remaining output and deliver a clean terminal Exit so attached and late clients close.
+        let mut guard = session.lock().await;
+        if guard.terminal_message.is_none() {
+            let tail = guard.osc52_filter.flush();
+            if !tail.is_empty() {
+                guard.replay.push(&tail);
+                let _ = fanout_chunk(&session, &mut guard, &tail, max_pending_bytes);
+            }
+            if guard.status == SessionStatus::Running {
+                guard.status = SessionStatus::Stopped;
+            }
+            guard.pty_control = None;
+            let terminal_msg = ControlMessage::Exit {
+                code: guard.exit_code,
+                signal: None,
+            };
+            guard.terminal_message = Some(terminal_msg.clone());
+            deliver_terminal(&session, &mut guard, terminal_msg);
         }
     });
 }
@@ -1432,5 +1451,65 @@ mod tests {
             hub.get_session("alice", &summary.id).await,
             Err(CoreError::SessionNotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn replays_terminal_error_and_closes_stream_for_late_attaching_client() {
+        let backend = Arc::new(FakeBackend::new());
+        let secrets = Arc::new(EnvAndEphemeralSecretStore::new());
+        let (audit, _) = AuditLogger::in_memory();
+
+        let hub = SessionHub::new(
+            backend.clone(),
+            test_catalog(),
+            secrets,
+            audit,
+            SessionHubConfig::default(),
+        );
+
+        let summary = match hub.create_session("alice", base_req()).await {
+            Ok(s) => s,
+            Err(err) => panic!("create failed: {err}"),
+        };
+
+        // Emit output and a terminal PTY error BEFORE any client attaches.
+        assert!(
+            backend
+                .push_pty_output(&summary.id, Bytes::from_static(b"booting...\n"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            backend
+                .trigger_error(&summary.id, "spawn failed: ENOENT")
+                .await
+                .is_ok()
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mut late = match hub.attach("alice", &summary.id, true).await {
+            Ok(c) => c,
+            Err(err) => panic!("late attach failed: {err}"),
+        };
+
+        let mut output = Vec::new();
+        let mut saw_error = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let saw_eof = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, late.rx.recv()).await {
+                Ok(Some(Frame::Output(bytes))) => output.extend_from_slice(&bytes),
+                Ok(Some(Frame::Control(ControlMessage::Error { message, .. }))) => {
+                    saw_error = Some(message);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break true,
+                Err(_) => panic!("late-attaching client hung after terminal PTY error"),
+            }
+        };
+
+        assert_eq!(output, b"booting...\n");
+        assert_eq!(saw_error.as_deref(), Some("spawn failed: ENOENT"));
+        assert!(saw_eof);
     }
 }

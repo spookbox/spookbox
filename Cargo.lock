@@ -4925,6 +4925,7 @@ dependencies = [
  "hex",
  "ignore",
  "jiff",
+ "libc",
  "microsandbox",
  "rand 0.10.4",
  "serde",

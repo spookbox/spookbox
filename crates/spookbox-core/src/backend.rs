@@ -646,6 +646,24 @@ impl FakeBackend {
         .map_err(|_| CoreError::Backend("fake PTY exit channel closed".to_owned()))
     }
 
+    /// Emits a synthetic terminal runtime error event for a fake sandbox.
+    pub async fn trigger_error(
+        &self,
+        sandbox_id: &str,
+        message: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        let tx = {
+            let guard = self.sandboxes.read().await;
+            guard
+                .get(sandbox_id)
+                .and_then(|s| s.pty_tx.clone())
+                .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?
+        };
+        tx.send(SandboxPtyEvent::Error(message.into()))
+            .await
+            .map_err(|_| CoreError::Backend("fake PTY error channel closed".to_owned()))
+    }
+
     /// Returns all stdin chunks recorded for `sandbox_id`.
     pub async fn recorded_inputs(&self, sandbox_id: &str) -> Vec<Vec<u8>> {
         let guard = self.sandboxes.read().await;

@@ -396,13 +396,13 @@ pub fn pack_sealed_workspace(
         let mut tar_builder = tar::Builder::new(encoder);
 
         for rel in &rel_paths {
-            // Re-verify via cap-std (O_NOFOLLOW / RESOLVE_BENEATH) to close TOCTOU symlink swaps.
-            let meta = root_dir.symlink_metadata(rel)?;
-            if meta.is_symlink() || !meta.is_file() {
+            // Walk every path component with O_DIRECTORY | O_NOFOLLOW and open the final
+            // file with O_NOFOLLOW, then read size/mode from the opened descriptor's fstat.
+            let Some((file, meta)) = open_file_nofollow(&root_dir, rel)? else {
                 return Err(CoreError::WorkspaceSecurity(format!(
-                    "symlink or non-regular file encountered during pack: {rel}"
+                    "file vanished or became non-regular during pack: {rel}"
                 )));
-            }
+            };
             let file_size = meta.len();
             if file_size > limits.max_file_bytes {
                 return Err(CoreError::WorkspaceSecurity(format!(
@@ -420,7 +420,6 @@ pub fn pack_sealed_workspace(
                 )));
             }
 
-            let file = root_dir.open(rel)?;
             let mut data = Vec::with_capacity(usize::try_from(file_size).unwrap_or(0));
             file.take(limits.max_file_bytes.saturating_add(1))
                 .read_to_end(&mut data)?;
@@ -429,6 +428,21 @@ pub fn pack_sealed_workspace(
                 return Err(CoreError::WorkspaceSecurity(format!(
                     "file '{rel}' grew past max file limit during read"
                 )));
+            }
+            if actual_len > file_size {
+                total_bytes = total_bytes
+                    .checked_add(actual_len - file_size)
+                    .ok_or_else(|| {
+                        CoreError::WorkspaceSecurity(
+                            "workspace total byte size overflow".to_owned(),
+                        )
+                    })?;
+                if total_bytes > limits.max_total_bytes {
+                    return Err(CoreError::WorkspaceSecurity(format!(
+                        "workspace total size {total_bytes} exceeds limit {}",
+                        limits.max_total_bytes
+                    )));
+                }
             }
 
             let mode = extract_unix_mode(&meta);
@@ -784,27 +798,61 @@ pub fn apply_workspace_changes(
         });
     }
 
-    // Phase 1: Inspect every changed target path on host (confined, no symlink following).
+    let deleted_paths: BTreeSet<&str> = diff
+        .entries
+        .iter()
+        .filter(|e| e.kind == WorkspaceFileChangeKind::Deleted)
+        .map(|e| e.path.as_str())
+        .collect();
+    let added_paths: BTreeSet<&str> = diff
+        .entries
+        .iter()
+        .filter(|e| e.kind == WorkspaceFileChangeKind::Added)
+        .map(|e| e.path.as_str())
+        .collect();
+
+    // Phase 1: Inspect every changed target path on host (component-wise O_NOFOLLOW).
     let mut conflicts = Vec::new();
     for entry in &diff.entries {
-        ensure_no_symlink_components(&root_dir, &entry.path)?;
-
-        let current_host = read_confined_state(&root_dir, &entry.path)?;
         let has_conflict = match entry.kind {
-            WorkspaceFileChangeKind::Added => match current_host {
-                None => false,
-                Some((ref host_sha, host_mode)) => {
-                    entry.guest_sha256.as_deref() != Some(host_sha.as_str())
-                        || entry.guest_mode != Some(host_mode)
-                }
-            },
-            WorkspaceFileChangeKind::Modified | WorkspaceFileChangeKind::Deleted => {
-                match (&entry.baseline_sha256, entry.baseline_mode, &current_host) {
-                    (Some(base_sha), Some(base_mode), Some((host_sha, host_mode))) => {
-                        base_sha != host_sha || base_mode != *host_mode
+            WorkspaceFileChangeKind::Added => {
+                if let Some(deleted_ancestor) = find_ancestor_in(&entry.path, &deleted_paths) {
+                    // File-to-directory replacement (`foo` deleted, `foo/bar` added):
+                    // verify no symlink exists up to the deleted ancestor; `foo/bar` cannot
+                    // exist yet while `foo` is still a regular file on the host.
+                    ensure_no_symlink_up_to(&root_dir, deleted_ancestor)?;
+                    false
+                } else {
+                    match inspect_host_target_nofollow(&root_dir, &entry.path)? {
+                        HostTargetState::Missing => false,
+                        HostTargetState::File { sha256, mode } => {
+                            entry.guest_sha256.as_deref() != Some(sha256.as_str())
+                                || entry.guest_mode != Some(mode)
+                        }
+                        HostTargetState::Directory => {
+                            // Directory-to-file replacement (`dir/child` deleted, `dir` added):
+                            // only conflict-free if every regular file under `dir` is being deleted.
+                            !is_dir_only_containing_deleted(&root_dir, &entry.path, &deleted_paths)?
+                        }
+                        HostTargetState::BlockedByFile => true,
                     }
-                    (Some(base_sha), None, Some((host_sha, _))) => base_sha != host_sha,
-                    _ => true,
+                }
+            }
+            WorkspaceFileChangeKind::Modified | WorkspaceFileChangeKind::Deleted => {
+                match inspect_host_target_nofollow(&root_dir, &entry.path)? {
+                    HostTargetState::File {
+                        sha256: host_sha,
+                        mode: host_mode,
+                    } => match (&entry.baseline_sha256, entry.baseline_mode) {
+                        (Some(base_sha), Some(base_mode)) => {
+                            base_sha != &host_sha || base_mode != host_mode
+                        }
+                        (Some(base_sha), None) => base_sha != &host_sha,
+                        (None, _) => true,
+                    },
+                    HostTargetState::Missing
+                    | HostTargetState::Directory
+                    | HostTargetState::BlockedByFile => true,
                 }
             }
         };
@@ -823,24 +871,49 @@ pub fn apply_workspace_changes(
         });
     }
 
-    // Phase 2: Apply all validated changes atomically within the confined root handle.
+    let force_overwrite = mode == WorkspaceApplyMode::Force;
+
+    // Phase 2a: Apply structural deletions FIRST (and prune emptied directories) so
+    // `file -> dir/file` and `dir/file -> file` replacements succeed cleanly.
     let mut applied_paths = Vec::with_capacity(diff.entries.len());
-    for entry in &diff.entries {
-        match entry.kind {
-            WorkspaceFileChangeKind::Added | WorkspaceFileChangeKind::Modified => {
-                let Some(guest) = guest_files.get(&entry.path) else {
-                    continue;
-                };
-                write_confined_atomic(&root_dir, &entry.path, &guest.bytes, guest.mode)?;
-                applied_paths.push(entry.path.clone());
-            }
-            WorkspaceFileChangeKind::Deleted => match root_dir.remove_file(&entry.path) {
-                Ok(()) => applied_paths.push(entry.path.clone()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(CoreError::Io(err)),
-            },
+    for entry in diff
+        .entries
+        .iter()
+        .filter(|e| e.kind == WorkspaceFileChangeKind::Deleted)
+    {
+        if remove_file_nofollow(&root_dir, &entry.path)? {
+            applied_paths.push(entry.path.clone());
         }
+        prune_empty_ancestor_dirs_nofollow(&root_dir, &entry.path, &added_paths)?;
     }
+
+    // Phase 2b: Apply additions and modifications atomically within component-wise
+    // O_NOFOLLOW parent handles.
+    for entry in diff
+        .entries
+        .iter()
+        .filter(|e| e.kind != WorkspaceFileChangeKind::Deleted)
+    {
+        let Some(guest) = guest_files.get(&entry.path) else {
+            continue;
+        };
+        if matches!(
+            inspect_host_target_nofollow(&root_dir, &entry.path)?,
+            HostTargetState::Directory
+        ) {
+            remove_dir_tree_nofollow(&root_dir, &entry.path, force_overwrite)?;
+        }
+        write_confined_atomic(
+            &root_dir,
+            &entry.path,
+            &guest.bytes,
+            guest.mode,
+            force_overwrite,
+        )?;
+        applied_paths.push(entry.path.clone());
+    }
+
+    applied_paths.sort();
 
     Ok(WorkspaceApplyResult {
         applied: true,
@@ -861,55 +934,451 @@ pub fn sanitized_git_baseline_args() -> Vec<String> {
     ]
 }
 
-fn ensure_no_symlink_components(root_dir: &Dir, rel_path: &str) -> Result<(), CoreError> {
-    let mut prefix = String::new();
-    for segment in rel_path.split('/') {
-        if !prefix.is_empty() {
-            prefix.push('/');
+enum HostTargetState {
+    Missing,
+    File { sha256: String, mode: u32 },
+    Directory,
+    BlockedByFile,
+}
+
+enum DirOpenOutcome {
+    Opened(Dir),
+    NotFound,
+    NotADirectory,
+}
+
+fn find_ancestor_in<'a>(rel_path: &'a str, set: &BTreeSet<&str>) -> Option<&'a str> {
+    for (idx, byte) in rel_path.bytes().enumerate() {
+        if byte == b'/'
+            && let Some(prefix) = rel_path.get(..idx)
+            && set.contains(prefix)
+        {
+            return Some(prefix);
         }
-        prefix.push_str(segment);
-        match root_dir.symlink_metadata(&prefix) {
+    }
+    None
+}
+
+fn is_symlink_io_error(parent: &Dir, component: &str, err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    #[cfg(not(unix))]
+    let _ = err;
+    parent
+        .symlink_metadata(component)
+        .is_ok_and(|meta| meta.is_symlink())
+}
+
+fn is_not_a_directory_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotADirectory {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ENOTDIR)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Opens a single child directory component under `parent` without following symlinks.
+fn open_dir_component_nofollow(parent: &Dir, component: &str) -> Result<DirOpenOutcome, CoreError> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        match parent.open_with(component, &opts) {
+            Ok(file) => Ok(DirOpenOutcome::Opened(Dir::from_std_file(file.into_std()))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(DirOpenOutcome::NotFound),
+            Err(err) if is_symlink_io_error(parent, component, &err) => {
+                Err(CoreError::WorkspaceSecurity(format!(
+                    "refusing to traverse symlink directory component: {component}"
+                )))
+            }
+            Err(err) if is_not_a_directory_error(&err) => Ok(DirOpenOutcome::NotADirectory),
+            Err(err) => Err(CoreError::Io(err)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match parent.symlink_metadata(component) {
             Ok(meta) => {
                 if meta.is_symlink() {
                     return Err(CoreError::WorkspaceSecurity(format!(
-                        "refusing to traverse or overwrite symlink path: {prefix}"
+                        "refusing to traverse symlink directory component: {component}"
                     )));
                 }
+                if !meta.is_dir() {
+                    return Ok(DirOpenOutcome::NotADirectory);
+                }
+                Ok(DirOpenOutcome::Opened(parent.open_dir(component)?))
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => {
-                return Err(CoreError::WorkspaceSecurity(format!(
-                    "confined metadata check failed for '{prefix}': {err}"
-                )));
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(DirOpenOutcome::NotFound),
+            Err(err) => Err(CoreError::Io(err)),
         }
     }
-    Ok(())
 }
 
-fn read_confined_state(root_dir: &Dir, rel_path: &str) -> Result<Option<(String, u32)>, CoreError> {
-    let host_mode = match root_dir.symlink_metadata(rel_path) {
+/// Opens every component of a directory path without following any symlink.
+fn open_dir_path_nofollow(root_dir: &Dir, rel_dir: &str) -> Result<DirOpenOutcome, CoreError> {
+    if rel_dir.is_empty() {
+        return Ok(DirOpenOutcome::Opened(root_dir.try_clone()?));
+    }
+    let mut current = root_dir.try_clone()?;
+    for segment in rel_dir.split('/') {
+        match open_dir_component_nofollow(&current, segment)? {
+            DirOpenOutcome::Opened(next) => current = next,
+            DirOpenOutcome::NotFound => return Ok(DirOpenOutcome::NotFound),
+            DirOpenOutcome::NotADirectory => return Ok(DirOpenOutcome::NotADirectory),
+        }
+    }
+    Ok(DirOpenOutcome::Opened(current))
+}
+
+/// Opens a regular file under `root_dir` by traversing every intermediate directory
+/// with `O_DIRECTORY | O_NOFOLLOW` and opening the final file with `O_NOFOLLOW | O_NONBLOCK`,
+/// returning both the opened file handle and its descriptor `fstat` metadata.
+fn open_file_nofollow(
+    root_dir: &Dir,
+    rel_path: &str,
+) -> Result<Option<(cap_std::fs::File, cap_std::fs::Metadata)>, CoreError> {
+    let (parent_dir, file_name) = match rel_path.rsplit_once('/') {
+        Some((parent, name)) => match open_dir_path_nofollow(root_dir, parent)? {
+            DirOpenOutcome::Opened(dir) => (dir, name),
+            DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => return Ok(None),
+        },
+        None => (root_dir.try_clone()?, rel_path),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = match parent_dir.open_with(file_name, &opts) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if is_symlink_io_error(&parent_dir, file_name, &err) => {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "refusing to open symlink path: {rel_path}"
+            )));
+        }
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(CoreError::WorkspaceSecurity(format!(
+            "non-regular file rejected: {rel_path}"
+        )));
+    }
+    Ok(Some((file, meta)))
+}
+
+fn ensure_no_symlink_up_to(root_dir: &Dir, rel_path: &str) -> Result<(), CoreError> {
+    let (parent_dir, leaf) = match rel_path.rsplit_once('/') {
+        Some((parent, name)) => match open_dir_path_nofollow(root_dir, parent)? {
+            DirOpenOutcome::Opened(dir) => (dir, name),
+            DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => return Ok(()),
+        },
+        None => (root_dir.try_clone()?, rel_path),
+    };
+    match parent_dir.symlink_metadata(leaf) {
+        Ok(meta) if meta.is_symlink() => Err(CoreError::WorkspaceSecurity(format!(
+            "refusing symlink path: {rel_path}"
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::Io(err)),
+    }
+}
+
+fn inspect_host_target_nofollow(
+    root_dir: &Dir,
+    rel_path: &str,
+) -> Result<HostTargetState, CoreError> {
+    let (parent_dir, leaf) = match rel_path.rsplit_once('/') {
+        Some((parent, name)) => match open_dir_path_nofollow(root_dir, parent)? {
+            DirOpenOutcome::Opened(dir) => (dir, name),
+            DirOpenOutcome::NotFound => return Ok(HostTargetState::Missing),
+            DirOpenOutcome::NotADirectory => return Ok(HostTargetState::BlockedByFile),
+        },
+        None => (root_dir.try_clone()?, rel_path),
+    };
+
+    match parent_dir.symlink_metadata(leaf) {
         Ok(meta) => {
             if meta.is_symlink() {
                 return Err(CoreError::WorkspaceSecurity(format!(
                     "symlink target rejected during apply: {rel_path}"
                 )));
             }
+            if meta.is_dir() {
+                return Ok(HostTargetState::Directory);
+            }
             if !meta.is_file() {
                 return Err(CoreError::WorkspaceSecurity(format!(
                     "non-regular file target rejected during apply: {rel_path}"
                 )));
             }
-            extract_unix_mode(&meta)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HostTargetState::Missing);
+        }
+        Err(err) => return Err(CoreError::Io(err)),
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match parent_dir.open_with(leaf, &opts) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HostTargetState::Missing);
+        }
+        Err(err) if is_symlink_io_error(&parent_dir, leaf, &err) => {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "symlink target rejected during apply: {rel_path}"
+            )));
+        }
         Err(err) => return Err(CoreError::Io(err)),
     };
 
-    let mut file = root_dir.open(rel_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(CoreError::WorkspaceSecurity(format!(
+            "non-regular file target rejected during apply: {rel_path}"
+        )));
+    }
+    let host_mode = extract_unix_mode(&meta);
     let mut data = Vec::new();
     file.read_to_end(&mut data)?;
-    Ok(Some((sha256_hex(&data), host_mode)))
+    Ok(HostTargetState::File {
+        sha256: sha256_hex(&data),
+        mode: host_mode,
+    })
+}
+
+fn is_dir_only_containing_deleted(
+    root_dir: &Dir,
+    rel_dir: &str,
+    deleted_paths: &BTreeSet<&str>,
+) -> Result<bool, CoreError> {
+    let dir = match open_dir_path_nofollow(root_dir, rel_dir)? {
+        DirOpenOutcome::Opened(d) => d,
+        DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => return Ok(true),
+    };
+    let mut stack = vec![(dir, rel_dir.to_owned())];
+    while let Some((cur_dir, prefix)) = stack.pop() {
+        for entry_res in cur_dir.entries()? {
+            let entry = entry_res?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Ok(false);
+            };
+            let child_rel = format!("{prefix}/{name}");
+            let meta = cur_dir.symlink_metadata(name)?;
+            if meta.is_symlink() {
+                return Err(CoreError::WorkspaceSecurity(format!(
+                    "symlink inside replaced directory rejected: {child_rel}"
+                )));
+            }
+            if meta.is_dir() {
+                if let DirOpenOutcome::Opened(sub) = open_dir_component_nofollow(&cur_dir, name)? {
+                    stack.push((sub, child_rel));
+                }
+            } else if !meta.is_file() || !deleted_paths.contains(child_rel.as_str()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn remove_dir_tree_nofollow(
+    root_dir: &Dir,
+    rel_dir: &str,
+    allow_files: bool,
+) -> Result<(), CoreError> {
+    let (parent_dir, dir_name) = match rel_dir.rsplit_once('/') {
+        Some((parent, name)) => match open_dir_path_nofollow(root_dir, parent)? {
+            DirOpenOutcome::Opened(d) => (d, name),
+            DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => return Ok(()),
+        },
+        None => (root_dir.try_clone()?, rel_dir),
+    };
+    remove_dir_tree_recursive(&parent_dir, dir_name, rel_dir, allow_files)
+}
+
+fn remove_dir_tree_recursive(
+    parent_dir: &Dir,
+    dir_name: &str,
+    rel_path: &str,
+    allow_files: bool,
+) -> Result<(), CoreError> {
+    let dir = match open_dir_component_nofollow(parent_dir, dir_name)? {
+        DirOpenOutcome::Opened(d) => d,
+        DirOpenOutcome::NotFound => return Ok(()),
+        DirOpenOutcome::NotADirectory => {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "expected directory while clearing replacement target: {rel_path}"
+            )));
+        }
+    };
+    for entry_res in dir.entries()? {
+        let entry = entry_res?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "non-UTF-8 entry inside replaced directory: {rel_path}"
+            )));
+        };
+        let child_rel = format!("{rel_path}/{name}");
+        let meta = dir.symlink_metadata(name)?;
+        if meta.is_symlink() {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "symlink inside replaced directory rejected: {child_rel}"
+            )));
+        }
+        if meta.is_dir() {
+            remove_dir_tree_recursive(&dir, name, &child_rel, allow_files)?;
+        } else if meta.is_file() && allow_files {
+            dir.remove_file(name)?;
+        } else {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "unexpected entry remaining inside replaced directory: {child_rel}"
+            )));
+        }
+    }
+    drop(dir);
+    match parent_dir.remove_dir(dir_name) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::Io(err)),
+    }
+}
+
+fn create_dir_all_nofollow(
+    root_dir: &Dir,
+    rel_dir: &str,
+    force_replace_file: bool,
+) -> Result<Dir, CoreError> {
+    if rel_dir.is_empty() {
+        return Ok(root_dir.try_clone()?);
+    }
+    let mut current = root_dir.try_clone()?;
+    for segment in rel_dir.split('/') {
+        match current.create_dir(segment) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(CoreError::Io(err)),
+        }
+        current = match open_dir_component_nofollow(&current, segment)? {
+            DirOpenOutcome::Opened(next) => next,
+            DirOpenOutcome::NotADirectory if force_replace_file => {
+                let meta = current.symlink_metadata(segment)?;
+                if meta.is_symlink() || !meta.is_file() {
+                    return Err(CoreError::WorkspaceSecurity(format!(
+                        "refusing to replace non-regular ancestor component: {segment}"
+                    )));
+                }
+                current.remove_file(segment)?;
+                current.create_dir(segment)?;
+                match open_dir_component_nofollow(&current, segment)? {
+                    DirOpenOutcome::Opened(next) => next,
+                    _ => {
+                        return Err(CoreError::WorkspaceSecurity(format!(
+                            "directory component vanished during apply: {segment}"
+                        )));
+                    }
+                }
+            }
+            DirOpenOutcome::NotADirectory => {
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("ancestor component '{segment}' is not a directory"),
+                )));
+            }
+            DirOpenOutcome::NotFound => {
+                return Err(CoreError::WorkspaceSecurity(format!(
+                    "directory component vanished during apply: {segment}"
+                )));
+            }
+        };
+    }
+    Ok(current)
+}
+
+fn remove_file_nofollow(root_dir: &Dir, rel_path: &str) -> Result<bool, CoreError> {
+    let (parent_dir, leaf) = match rel_path.rsplit_once('/') {
+        Some((parent, name)) => match open_dir_path_nofollow(root_dir, parent)? {
+            DirOpenOutcome::Opened(dir) => (dir, name),
+            DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => return Ok(false),
+        },
+        None => (root_dir.try_clone()?, rel_path),
+    };
+    match parent_dir.symlink_metadata(leaf) {
+        Ok(meta) if meta.is_symlink() => {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "refusing to delete symlink target: {rel_path}"
+            )));
+        }
+        Ok(meta) if meta.is_dir() => return Ok(false),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CoreError::Io(err)),
+    }
+    match parent_dir.remove_file(leaf) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::Io(err)),
+    }
+}
+
+fn prune_empty_ancestor_dirs_nofollow(
+    root_dir: &Dir,
+    deleted_rel_path: &str,
+    added_paths: &BTreeSet<&str>,
+) -> Result<(), CoreError> {
+    let mut current_rel = deleted_rel_path;
+    while let Some((parent, _)) = current_rel.rsplit_once('/') {
+        let should_prune = added_paths.contains(parent) || {
+            matches!(
+                open_dir_path_nofollow(root_dir, parent)?,
+                DirOpenOutcome::Opened(d) if d.entries().is_ok_and(|mut it| it.next().is_none())
+            )
+        };
+        if !should_prune {
+            break;
+        }
+        let (grandparent, dir_name) = match parent.rsplit_once('/') {
+            Some((gp, name)) => match open_dir_path_nofollow(root_dir, gp)? {
+                DirOpenOutcome::Opened(d) => (d, name),
+                DirOpenOutcome::NotFound | DirOpenOutcome::NotADirectory => break,
+            },
+            None => (root_dir.try_clone()?, parent),
+        };
+        match grandparent.remove_dir(dir_name) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+        current_rel = parent;
+    }
+    Ok(())
 }
 
 fn write_confined_atomic(
@@ -917,23 +1386,17 @@ fn write_confined_atomic(
     rel_path: &str,
     bytes: &[u8],
     mode: u32,
+    force_replace_ancestor_file: bool,
 ) -> Result<(), CoreError> {
-    let parent_dir = match rel_path.rsplit_once('/') {
-        Some((parent, _)) => {
-            root_dir.create_dir_all(parent)?;
-            ensure_no_symlink_components(root_dir, parent)?;
-            parent
-        }
-        None => "",
+    let (parent_dir, leaf) = match rel_path.rsplit_once('/') {
+        Some((parent, name)) => (
+            create_dir_all_nofollow(root_dir, parent, force_replace_ancestor_file)?,
+            name,
+        ),
+        None => (root_dir.try_clone()?, rel_path),
     };
 
     let tmp_name = format!(".spookbox-apply-{}.tmp", Uuid::new_v4().simple());
-    let tmp_rel = if parent_dir.is_empty() {
-        tmp_name
-    } else {
-        format!("{parent_dir}/{tmp_name}")
-    };
-
     let sanitized_mode = sanitize_file_mode(mode);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -941,29 +1404,44 @@ fn write_confined_atomic(
     {
         use cap_std::fs::OpenOptionsExt;
         opts.mode(sanitized_mode);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
 
-    let mut file = root_dir.open_with(&tmp_rel, &opts)?;
+    let mut file = parent_dir.open_with(&tmp_name, &opts)?;
     #[cfg(unix)]
     {
         use cap_std::fs::{Permissions, PermissionsExt};
         if let Err(err) = file.set_permissions(Permissions::from_mode(sanitized_mode)) {
             drop(file);
-            let _ = root_dir.remove_file(&tmp_rel);
+            let _ = parent_dir.remove_file(&tmp_name);
             return Err(CoreError::Io(err));
         }
     }
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = root_dir.remove_file(&tmp_rel);
+        let _ = parent_dir.remove_file(&tmp_name);
         return Err(CoreError::Io(err));
     }
     drop(file);
 
-    // Re-check final target has not been swapped to a symlink before atomic rename.
-    ensure_no_symlink_components(root_dir, rel_path)?;
-    if let Err(err) = root_dir.rename(&tmp_rel, root_dir, rel_path) {
-        let _ = root_dir.remove_file(&tmp_rel);
+    // Re-check final target in the opened parent dir is not a symlink before atomic rename.
+    match parent_dir.symlink_metadata(leaf) {
+        Ok(meta) if meta.is_symlink() => {
+            let _ = parent_dir.remove_file(&tmp_name);
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "refusing to overwrite symlink target: {rel_path}"
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let _ = parent_dir.remove_file(&tmp_name);
+            return Err(CoreError::Io(err));
+        }
+    }
+
+    if let Err(err) = parent_dir.rename(&tmp_name, &parent_dir, leaf) {
+        let _ = parent_dir.remove_file(&tmp_name);
         return Err(CoreError::Io(err));
     }
     Ok(())
@@ -1346,5 +1824,178 @@ mod tests {
             };
             assert_eq!(meta.permissions().mode() & 0o777, 0o755);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_in_root_directory_symlink_during_nofollow_open_and_apply() {
+        use std::os::unix::fs::symlink;
+
+        let dir = match TempDir::new() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let root = dir.path();
+        assert!(fs::create_dir_all(root.join("private")).is_ok());
+        assert!(fs::write(root.join("private/config.json"), "secret-value").is_ok());
+        // In-root symlink `src -> private` simulating a TOCTOU directory swap.
+        assert!(symlink("private", root.join("src")).is_ok());
+
+        let root_dir = match Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
+            Ok(d) => d,
+            Err(err) => panic!("open dir failed: {err}"),
+        };
+        assert!(matches!(
+            open_file_nofollow(&root_dir, "src/config.json"),
+            Err(CoreError::WorkspaceSecurity(_))
+        ));
+
+        let manifest = WorkspaceManifest::from_entries(BTreeMap::new());
+        let mut guest = BTreeMap::new();
+        guest.insert(
+            "src/config.json".to_owned(),
+            UnpackedFile::from_bytes(b"overwrite".to_vec(), 0o644),
+        );
+        assert!(matches!(
+            apply_workspace_changes(
+                root,
+                &manifest,
+                &BTreeMap::new(),
+                &guest,
+                WorkspaceApplyMode::Force,
+            ),
+            Err(CoreError::WorkspaceSecurity(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("private/config.json"))
+                .ok()
+                .as_deref(),
+            Some("secret-value")
+        );
+    }
+
+    #[test]
+    fn applies_file_to_directory_and_directory_to_file_replacements_safely() {
+        let dir = match TempDir::new() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let root = dir.path();
+        assert!(fs::write(root.join("foo"), "old file\n").is_ok());
+        assert!(fs::create_dir_all(root.join("bar/empty_sub")).is_ok());
+        assert!(fs::write(root.join("bar/child.txt"), "old child\n").is_ok());
+
+        let packed = match pack_sealed_workspace(root, &WorkspaceLimits::default()) {
+            Ok(p) => p,
+            Err(err) => panic!("pack failed: {err}"),
+        };
+
+        // Guest replaces file `foo` with `foo/nested.txt` AND replaces `bar/` (with nested empty subdir) with regular file `bar`.
+        let mut guest_files = BTreeMap::new();
+        guest_files.insert(
+            "foo/nested.txt".to_owned(),
+            UnpackedFile::from_bytes(b"new nested\n".to_vec(), 0o644),
+        );
+        guest_files.insert(
+            "bar".to_owned(),
+            UnpackedFile::from_bytes(b"now a file\n".to_vec(), 0o644),
+        );
+
+        let res = match apply_workspace_changes(
+            root,
+            &packed.manifest,
+            &packed.baseline_contents,
+            &guest_files,
+            WorkspaceApplyMode::Safe,
+        ) {
+            Ok(r) => r,
+            Err(err) => panic!("structural file<->dir apply failed: {err}"),
+        };
+        assert!(res.applied);
+        assert_eq!(
+            fs::read_to_string(root.join("foo/nested.txt"))
+                .ok()
+                .as_deref(),
+            Some("new nested\n")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("bar")).ok().as_deref(),
+            Some("now a file\n")
+        );
+
+        // Verify untracked host file inside a directory being replaced with a file fails closed in Safe mode,
+        // and an untracked regular file blocking a new directory descendant also reports a conflict cleanly in Safe mode.
+        let dir2 = match TempDir::new() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let root2 = dir2.path();
+        assert!(fs::create_dir_all(root2.join("pkg")).is_ok());
+        assert!(fs::write(root2.join("pkg/a.txt"), "tracked\n").is_ok());
+        let packed2 = match pack_sealed_workspace(root2, &WorkspaceLimits::default()) {
+            Ok(p) => p,
+            Err(err) => panic!("pack2 failed: {err}"),
+        };
+        // Host adds an untracked file inside `pkg` AND an untracked regular file `blocker` after baseline.
+        assert!(fs::write(root2.join("pkg/untracked.txt"), "keep me\n").is_ok());
+        assert!(fs::write(root2.join("blocker"), "host file\n").is_ok());
+
+        let mut guest2 = BTreeMap::new();
+        guest2.insert(
+            "pkg".to_owned(),
+            UnpackedFile::from_bytes(b"file replacing dir\n".to_vec(), 0o644),
+        );
+        guest2.insert(
+            "blocker/child.txt".to_owned(),
+            UnpackedFile::from_bytes(b"child under blocker\n".to_vec(), 0o644),
+        );
+        let res2 = match apply_workspace_changes(
+            root2,
+            &packed2.manifest,
+            &packed2.baseline_contents,
+            &guest2,
+            WorkspaceApplyMode::Safe,
+        ) {
+            Ok(r) => r,
+            Err(err) => panic!("safe apply should report conflicts cleanly: {err}"),
+        };
+        assert!(!res2.applied);
+        assert_eq!(
+            res2.conflicts,
+            vec!["blocker/child.txt".to_owned(), "pkg".to_owned()]
+        );
+        assert_eq!(
+            fs::read_to_string(root2.join("pkg/untracked.txt"))
+                .ok()
+                .as_deref(),
+            Some("keep me\n")
+        );
+        assert_eq!(
+            fs::read_to_string(root2.join("blocker")).ok().as_deref(),
+            Some("host file\n")
+        );
+
+        // Force mode resolves both structural conflicts cleanly.
+        let res_force = match apply_workspace_changes(
+            root2,
+            &packed2.manifest,
+            &packed2.baseline_contents,
+            &guest2,
+            WorkspaceApplyMode::Force,
+        ) {
+            Ok(r) => r,
+            Err(err) => panic!("force apply should resolve structural conflicts: {err}"),
+        };
+        assert!(res_force.applied);
+        assert_eq!(
+            fs::read_to_string(root2.join("pkg")).ok().as_deref(),
+            Some("file replacing dir\n")
+        );
+        assert_eq!(
+            fs::read_to_string(root2.join("blocker/child.txt"))
+                .ok()
+                .as_deref(),
+            Some("child under blocker\n")
+        );
     }
 }

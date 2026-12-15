@@ -229,12 +229,15 @@ pub async fn init_git_clone_workspace(
     }
 
     if let Some(target_ref) = git_ref {
+        // Place the validated ref (already guaranteed not to start with '-') in the
+        // revision position before `--` so Git treats it as a branch/tag/commit
+        // rather than a pathspec even if a tracked file shares the same name.
         let checkout_args = vec![
             "-C".to_owned(),
             workdir.to_owned(),
             "checkout".to_owned(),
-            "--".to_owned(),
             target_ref.clone(),
+            "--".to_owned(),
         ];
         let checkout_out = backend
             .exec_command(sandbox_id, "git", &checkout_args, workdir, &BTreeMap::new())
@@ -523,13 +526,15 @@ impl SandboxBackend for MicrosandboxBackend {
 
     async fn remove_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {
         let sb = {
-            let mut guard = self.sandboxes.write().await;
-            guard.remove(sandbox_id)
+            let guard = self.sandboxes.read().await;
+            guard.get(sandbox_id).cloned()
         };
         if let Some(sb) = sb {
             sb.destroy()
                 .await
                 .map_err(|err| CoreError::Backend(format!("sandbox destroy failed: {err}")))?;
+            let mut guard = self.sandboxes.write().await;
+            guard.remove(sandbox_id);
         } else {
             self.context
                 .sandboxes()
@@ -573,6 +578,7 @@ struct FakeSandboxState {
 pub struct FakeBackend {
     sandboxes: Arc<RwLock<BTreeMap<String, FakeSandboxState>>>,
     recorded_commands: Arc<Mutex<Vec<RecordedCommand>>>,
+    fail_next_remove: Arc<Mutex<bool>>,
     echo_stdin: bool,
 }
 
@@ -591,8 +597,15 @@ impl FakeBackend {
         Self {
             sandboxes: Arc::new(RwLock::new(BTreeMap::new())),
             recorded_commands: Arc::new(Mutex::new(Vec::new())),
+            fail_next_remove: Arc::new(Mutex::new(false)),
             echo_stdin: false,
         }
+    }
+
+    /// Causes the next [`SandboxBackend::remove_sandbox`] call to return a transient backend error.
+    pub async fn fail_next_remove(&self) {
+        let mut guard = self.fail_next_remove.lock().await;
+        *guard = true;
     }
 
     /// When enabled, bytes written to PTY stdin are echoed back as PTY output.
@@ -840,6 +853,15 @@ impl SandboxBackend for FakeBackend {
     }
 
     async fn remove_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {
+        {
+            let mut fail = self.fail_next_remove.lock().await;
+            if *fail {
+                *fail = false;
+                return Err(CoreError::Backend(
+                    "simulated transient backend removal failure".to_owned(),
+                ));
+            }
+        }
         let mut guard = self.sandboxes.write().await;
         guard.remove(sandbox_id);
         Ok(())
@@ -901,5 +923,15 @@ mod tests {
             "http.https://github.com/.extraHeader=Authorization: Bearer $MSB_SPOOKBOX_GIT_TOKEN"
         )));
         assert!(first.args.iter().any(|a| a == "--"));
+
+        let second = match cmds.get(1) {
+            Some(c) => c,
+            None => panic!("expected checkout command"),
+        };
+        assert_eq!(second.program, "git");
+        assert_eq!(
+            second.args,
+            vec!["-C", "/workspace", "checkout", "main", "--"]
+        );
     }
 }

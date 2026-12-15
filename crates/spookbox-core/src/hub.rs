@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use jiff::Timestamp;
 use spookbox_protocol::{
     ControlMessage, CreateSessionRequest, DEFAULT_FLOW_WINDOW_BYTES, Frame, MAX_DATA_PAYLOAD_BYTES,
@@ -56,11 +55,27 @@ impl Default for SessionHubConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    /// All deliverable bytes/frames sent (or paused waiting for `FlowAck` credits).
+    Idle,
+    /// Outbound channel is temporarily full; wake up when a channel slot opens.
+    WaitChannel,
+    /// Queued terminal `Exit`/`Error` control frame has been delivered; drop sender cleanly.
+    TerminalDelivered,
+    /// Client receiver was closed.
+    Disconnected,
+}
+
 struct AttachedClient {
     read_only: bool,
     flow: SenderFlowControl,
-    pending_chunks: VecDeque<Bytes>,
-    pending_bytes: usize,
+    /// Coalesced raw output bytes awaiting `FlowAck` credits or channel capacity.
+    pending_bytes: VecDeque<u8>,
+    /// Terminal lifecycle notification (`Exit` or `Error`) delivered once pending output drains.
+    pending_terminal: Option<ControlMessage>,
+    /// Guards against spawning duplicate channel-readiness drain waiters for this client.
+    drain_scheduled: bool,
     tx: mpsc::Sender<Frame>,
 }
 
@@ -71,97 +86,169 @@ impl AttachedClient {
         Self {
             read_only,
             flow,
-            pending_chunks: VecDeque::new(),
-            pending_bytes: 0,
+            pending_bytes: VecDeque::new(),
+            pending_terminal: None,
+            drain_scheduled: false,
             tx,
         }
     }
 
-    /// Enqueues `chunk` for delivery, respecting credit limits and `max_pending_bytes`.
+    /// Enqueues `chunk` for delivery, coalescing small chunks and enforcing `max_pending_bytes`.
     ///
-    /// Returns `Ok(())` if delivered or buffered cleanly, or `Err(reason)` when the
+    /// Returns `Ok(DrainOutcome)` if delivered or buffered cleanly, or `Err(reason)` when the
     /// client must be evicted (disconnected or slow consumer exceeding buffer cap).
-    fn enqueue_output(&mut self, chunk: Bytes, max_pending_bytes: usize) -> Result<(), String> {
+    fn enqueue_output(
+        &mut self,
+        chunk: &[u8],
+        max_pending_bytes: usize,
+    ) -> Result<DrainOutcome, String> {
         if chunk.is_empty() {
-            return Ok(());
+            return Ok(DrainOutcome::Idle);
         }
         if self.tx.is_closed() {
             return Err("client receiver disconnected".to_owned());
         }
 
-        self.pending_chunks.push_back(chunk);
-        self.pending_bytes = self
-            .pending_bytes
-            .saturating_add(self.pending_chunks.back().map_or(0, Bytes::len));
+        self.pending_bytes.extend(chunk.iter().copied());
+        let outcome = self.drain_available();
+        if outcome == DrainOutcome::Disconnected {
+            return Err("client receiver disconnected".to_owned());
+        }
 
-        self.drain_available(true)?;
-
-        if self.pending_bytes > max_pending_bytes {
+        if self.pending_bytes.len() > max_pending_bytes {
             return Err(format!(
                 "slow client exceeded pending buffer limit ({} > {max_pending_bytes} bytes)",
-                self.pending_bytes
+                self.pending_bytes.len()
             ));
         }
-        Ok(())
+        Ok(outcome)
     }
 
-    /// Applies a `FlowAck` credit grant and drains buffered output chunks.
-    fn apply_ack(&mut self, acked_bytes: u32) -> Result<(), CoreError> {
+    /// Applies a `FlowAck` credit grant and drains coalesced buffered output (and any
+    /// queued terminal notification once all buffered output has been flushed).
+    fn apply_ack(&mut self, acked_bytes: u32) -> Result<DrainOutcome, CoreError> {
         let _ = self.flow.apply_ack(acked_bytes)?;
-        let _ = self.drain_available(false);
-        Ok(())
+        Ok(self.drain_available())
     }
 
-    /// Sends as many buffered bytes as available `FlowAck` credits and channel capacity allow.
+    /// Queues a terminal lifecycle frame (`Exit` or `Error`) for guaranteed delivery
+    /// once all buffered output has drained.
+    fn queue_terminal(&mut self, msg: ControlMessage) -> DrainOutcome {
+        self.pending_terminal = Some(msg);
+        self.drain_available()
+    }
+
+    /// Sends as many coalesced buffered bytes as available `FlowAck` credits and channel
+    /// capacity allow, followed by any queued terminal lifecycle control frame.
     ///
     /// Reserves a channel slot via `try_reserve()` BEFORE deducting credits so a full
     /// channel never leaks credit accounting.
-    fn drain_available(&mut self, evict_on_full: bool) -> Result<(), String> {
-        while let Some(front) = self.pending_chunks.pop_front() {
-            let chunk_len = front.len();
-            let max_grant = chunk_len.min(MAX_DATA_PAYLOAD_BYTES);
+    fn drain_available(&mut self) -> DrainOutcome {
+        while !self.pending_bytes.is_empty() {
+            let max_grant = self.pending_bytes.len().min(MAX_DATA_PAYLOAD_BYTES);
             if self.flow.available_credits() == 0 {
                 // Record pause transition if not yet paused, without consuming credits.
                 let _ = self.flow.take_credits(max_grant);
-                self.pending_chunks.push_front(front);
-                break;
+                return DrainOutcome::Idle;
             }
 
             let permit = match self.tx.try_reserve() {
                 Ok(permit) => permit,
                 Err(mpsc::error::TrySendError::Full(())) => {
-                    self.pending_chunks.push_front(front);
-                    if evict_on_full {
-                        return Err("slow client outbound channel full".to_owned());
-                    }
-                    break;
+                    return DrainOutcome::WaitChannel;
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => {
-                    return Err("client receiver disconnected".to_owned());
+                    return DrainOutcome::Disconnected;
                 }
             };
 
             let granted = self.flow.take_credits(max_grant);
             if granted == 0 {
                 drop(permit);
-                self.pending_chunks.push_front(front);
-                break;
+                return DrainOutcome::Idle;
             }
 
-            let to_send = front.slice(..granted);
-            let remainder = front.slice(granted..);
-            permit.send(Frame::Output(to_send.to_vec()));
-            self.pending_bytes = self.pending_bytes.saturating_sub(granted);
-            if !remainder.is_empty() {
-                self.pending_chunks.push_front(remainder);
+            let payload: Vec<u8> = self.pending_bytes.drain(..granted).collect();
+            permit.send(Frame::Output(payload));
+        }
+
+        if self.pending_terminal.is_some() {
+            match self.tx.try_reserve() {
+                Ok(permit) => {
+                    if let Some(msg) = self.pending_terminal.take() {
+                        permit.send(Frame::Control(msg));
+                    }
+                    return DrainOutcome::TerminalDelivered;
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    return DrainOutcome::WaitChannel;
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return DrainOutcome::Disconnected;
+                }
             }
         }
-        Ok(())
+
+        DrainOutcome::Idle
     }
 
     fn try_send_control(&self, msg: ControlMessage) {
         let _ = self.tx.try_send(Frame::Control(msg));
     }
+}
+
+/// Spawns a single-flight waiter that resumes draining `client_id` as soon as
+/// outbound channel capacity becomes available.
+fn schedule_drain_if_needed(
+    session: &Arc<Mutex<SessionState>>,
+    client_id: Uuid,
+    client: &mut AttachedClient,
+) {
+    if client.drain_scheduled {
+        return;
+    }
+    client.drain_scheduled = true;
+    let tx = client.tx.clone();
+    let session = session.clone();
+
+    tokio::spawn(async move {
+        let permit = match tx.reserve().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                let mut guard = session.lock().await;
+                if guard.clients.remove(&client_id).is_some() {
+                    guard.broadcast_peer_counts();
+                }
+                return;
+            }
+        };
+
+        let mut guard = session.lock().await;
+        // Release the reserved permit while holding `session` so no other sender
+        // can steal the slot before `drain_available()` claims it.
+        drop(permit);
+
+        let outcome = if let Some(client) = guard.clients.get_mut(&client_id) {
+            client.drain_scheduled = false;
+            client.drain_available()
+        } else {
+            return;
+        };
+
+        match outcome {
+            DrainOutcome::WaitChannel => {
+                if let Some(client) = guard.clients.get_mut(&client_id) {
+                    schedule_drain_if_needed(&session, client_id, client);
+                }
+            }
+            DrainOutcome::TerminalDelivered | DrainOutcome::Disconnected => {
+                if guard.clients.remove(&client_id).is_some() {
+                    guard.broadcast_peer_counts();
+                }
+            }
+            DrainOutcome::Idle => {}
+        }
+    });
 }
 
 struct SessionState {
@@ -319,14 +406,30 @@ impl ClientAttachment {
     }
 
     /// Processes a `FlowAck` (`0x03`) frame from this client, replenishing credits
-    /// and draining any buffered output chunks.
+    /// and draining any buffered output chunks (and any queued terminal notification).
     pub async fn ack_flow(&self, acked_bytes: u32) -> Result<(), CoreError> {
         let mut guard = self.session.lock().await;
-        let client = guard
-            .clients
-            .get_mut(&self.client_id)
-            .ok_or_else(|| CoreError::Forbidden("client attachment is closed".to_owned()))?;
-        client.apply_ack(acked_bytes)
+        let outcome = {
+            let client = guard
+                .clients
+                .get_mut(&self.client_id)
+                .ok_or_else(|| CoreError::Forbidden("client attachment is closed".to_owned()))?;
+            client.apply_ack(acked_bytes)?
+        };
+        match outcome {
+            DrainOutcome::WaitChannel => {
+                if let Some(client) = guard.clients.get_mut(&self.client_id) {
+                    schedule_drain_if_needed(&self.session, self.client_id, client);
+                }
+            }
+            DrainOutcome::TerminalDelivered | DrainOutcome::Disconnected => {
+                if guard.clients.remove(&self.client_id).is_some() {
+                    guard.broadcast_peer_counts();
+                }
+            }
+            DrainOutcome::Idle => {}
+        }
+        Ok(())
     }
 
     /// Returns the number of times this client hit backpressure pause so far.
@@ -633,7 +736,7 @@ impl SessionHub {
         let client_id = Uuid::new_v4();
         let (tx, rx) = mpsc::channel(self.config.client_channel_capacity);
 
-        let (pty_to_nudge, replay_bytes, exit_code) = {
+        let (pty_to_nudge, replay_bytes) = {
             let mut guard = handle.lock().await;
             let _ = guard.prune_disconnected();
             let mut client = AttachedClient::new(read_only, self.config.flow_window_bytes, tx);
@@ -645,13 +748,20 @@ impl SessionHub {
             });
 
             let snap = guard.replay.snapshot();
+            let mut outcome = DrainOutcome::Idle;
             if !snap.bytes.is_empty() {
-                for slice in snap.bytes.chunks(MAX_DATA_PAYLOAD_BYTES) {
-                    let _ = client.enqueue_output(
-                        Bytes::copy_from_slice(slice),
-                        self.config.client_max_pending_bytes,
-                    );
+                if let Ok(o) =
+                    client.enqueue_output(&snap.bytes, self.config.client_max_pending_bytes)
+                {
+                    outcome = o;
                 }
+            }
+
+            if let Some(code) = guard.exit_code {
+                outcome = client.queue_terminal(ControlMessage::Exit {
+                    code: Some(code),
+                    signal: None,
+                });
             }
 
             let nudge = if snap.request_sigwinch && guard.status == SessionStatus::Running {
@@ -659,22 +769,19 @@ impl SessionHub {
             } else {
                 None
             };
-            let exit_code = guard.exit_code;
 
-            guard.clients.insert(client_id, client);
-            guard.broadcast_peer_counts();
-            (nudge, snap.bytes.len(), exit_code)
-        };
-
-        if let Some(code) = exit_code {
-            let guard = handle.lock().await;
-            if let Some(c) = guard.clients.get(&client_id) {
-                c.try_send_control(ControlMessage::Exit {
-                    code: Some(code),
-                    signal: None,
-                });
+            if !matches!(
+                outcome,
+                DrainOutcome::TerminalDelivered | DrainOutcome::Disconnected
+            ) {
+                if outcome == DrainOutcome::WaitChannel {
+                    schedule_drain_if_needed(&handle, client_id, &mut client);
+                }
+                guard.clients.insert(client_id, client);
+                guard.broadcast_peer_counts();
             }
-        }
+            (nudge, snap.bytes.len())
+        };
 
         if let Some(pty) = pty_to_nudge {
             // Best-effort SIGWINCH redraw nudge so full-screen TUIs repaint on attach.
@@ -707,12 +814,15 @@ impl SessionHub {
     pub async fn stop_session(&self, owner_id: &str, session_id: &str) -> Result<(), CoreError> {
         let handle = self.get_authorized_handle(owner_id, session_id).await?;
         let sandbox_id = {
-            let mut guard = handle.lock().await;
-            guard.status = SessionStatus::Stopped;
-            guard.pty_control = None;
+            let guard = handle.lock().await;
             guard.sandbox_id.clone()
         };
         self.backend.stop_sandbox(&sandbox_id).await?;
+        {
+            let mut guard = handle.lock().await;
+            guard.status = SessionStatus::Stopped;
+            guard.pty_control = None;
+        }
         self.audit.log(
             AuditEventKind::SessionStopped,
             owner_id,
@@ -724,20 +834,28 @@ impl SessionHub {
     }
 
     /// Stops and removes a sandbox session from the hub and backend (enforcing IDOR ownership).
+    ///
+    /// Retains the session record in the hub if backend removal fails so callers can
+    /// inspect and retry removal cleanly.
     pub async fn remove_session(&self, owner_id: &str, session_id: &str) -> Result<(), CoreError> {
         let handle = self.get_authorized_handle(owner_id, session_id).await?;
         let sandbox_id = {
+            let guard = handle.lock().await;
+            guard.sandbox_id.clone()
+        };
+
+        self.backend.remove_sandbox(&sandbox_id).await?;
+
+        {
             let mut guard = handle.lock().await;
             guard.status = SessionStatus::Stopped;
             guard.pty_control = None;
             guard.clients.clear();
-            guard.sandbox_id.clone()
-        };
+        }
         {
             let mut guard = self.sessions.write().await;
             guard.remove(session_id);
         }
-        self.backend.remove_sandbox(&sandbox_id).await?;
         self.audit.log(
             AuditEventKind::SessionRemoved,
             owner_id,
@@ -790,8 +908,7 @@ fn spawn_pty_fanout_task(
                             Vec::new()
                         } else {
                             guard.replay.push(&filtered);
-                            let chunk = Bytes::from(filtered);
-                            fanout_chunk(&mut guard, &chunk, max_pending_bytes)
+                            fanout_chunk(&session, &mut guard, &filtered, max_pending_bytes)
                         }
                     };
                     if !evicted.is_empty() {
@@ -817,26 +934,26 @@ fn spawn_pty_fanout_task(
                     let tail = guard.osc52_filter.flush();
                     if !tail.is_empty() {
                         guard.replay.push(&tail);
-                        let chunk = Bytes::from(tail);
-                        let _ = fanout_chunk(&mut guard, &chunk, max_pending_bytes);
+                        let _ = fanout_chunk(&session, &mut guard, &tail, max_pending_bytes);
                     }
                     guard.status = SessionStatus::Stopped;
                     guard.exit_code = code;
                     guard.pty_control = None;
-                    for client in guard.clients.values() {
-                        client.try_send_control(ControlMessage::Exit { code, signal });
-                    }
+                    deliver_terminal(&session, &mut guard, ControlMessage::Exit { code, signal });
                     break;
                 }
                 SandboxPtyEvent::Error(msg) => {
                     let mut guard = session.lock().await;
                     guard.status = SessionStatus::Failed;
-                    for client in guard.clients.values() {
-                        client.try_send_control(ControlMessage::Error {
+                    guard.pty_control = None;
+                    deliver_terminal(
+                        &session,
+                        &mut guard,
+                        ControlMessage::Error {
                             code: "pty_error".to_owned(),
-                            message: msg.clone(),
-                        });
-                    }
+                            message: msg,
+                        },
+                    );
                     break;
                 }
             }
@@ -844,14 +961,52 @@ fn spawn_pty_fanout_task(
     });
 }
 
-fn fanout_chunk(guard: &mut SessionState, chunk: &Bytes, max_pending_bytes: usize) -> Vec<String> {
+fn deliver_terminal(
+    session: &Arc<Mutex<SessionState>>,
+    guard: &mut SessionState,
+    msg: ControlMessage,
+) {
+    let mut to_remove = Vec::new();
+    for (&cid, client) in &mut guard.clients {
+        match client.queue_terminal(msg.clone()) {
+            DrainOutcome::TerminalDelivered | DrainOutcome::Disconnected => {
+                to_remove.push(cid);
+            }
+            DrainOutcome::WaitChannel => {
+                schedule_drain_if_needed(session, cid, client);
+            }
+            DrainOutcome::Idle => {
+                // Pending output is paused awaiting `FlowAck`; `ack_flow` will deliver
+                // `pending_terminal` and remove the client once output drains.
+            }
+        }
+    }
+    for cid in to_remove {
+        guard.clients.remove(&cid);
+    }
+}
+
+fn fanout_chunk(
+    session: &Arc<Mutex<SessionState>>,
+    guard: &mut SessionState,
+    chunk: &[u8],
+    max_pending_bytes: usize,
+) -> Vec<String> {
     let mut to_evict = Vec::new();
     for (&cid, client) in &mut guard.clients {
-        if let Err(reason) = client.enqueue_output(chunk.clone(), max_pending_bytes) {
-            client.try_send_control(ControlMessage::ResyncRequired {
-                reason: reason.clone(),
-            });
-            to_evict.push((cid, reason));
+        match client.enqueue_output(chunk, max_pending_bytes) {
+            Ok(DrainOutcome::WaitChannel) => {
+                schedule_drain_if_needed(session, cid, client);
+            }
+            Ok(
+                DrainOutcome::Idle | DrainOutcome::TerminalDelivered | DrainOutcome::Disconnected,
+            ) => {}
+            Err(reason) => {
+                client.try_send_control(ControlMessage::ResyncRequired {
+                    reason: reason.clone(),
+                });
+                to_evict.push((cid, reason));
+            }
         }
     }
     let mut reasons = Vec::with_capacity(to_evict.len());
@@ -869,6 +1024,7 @@ fn fanout_chunk(guard: &mut SessionState, chunk: &Bytes, max_pending_bytes: usiz
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
     use spookbox_protocol::TemplateSpec;
 
     use super::*;
@@ -1098,5 +1254,186 @@ mod tests {
         writer.detach().await;
         observer.detach().await;
         assert!(hub.remove_session("alice", &summary.id).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn resumes_pending_output_without_stalling_on_small_channel_and_coalesces_tiny_chunks() {
+        let backend = Arc::new(FakeBackend::new());
+        let secrets = Arc::new(EnvAndEphemeralSecretStore::new());
+        let (audit, _) = AuditLogger::in_memory();
+
+        // Tiny channel capacity (2) + tiny credit window (100 bytes) to exercise both
+        // coalescing and async channel-readiness drain resumption.
+        let hub = SessionHub::new(
+            backend.clone(),
+            test_catalog(),
+            secrets,
+            audit,
+            SessionHubConfig {
+                flow_window_bytes: 100,
+                client_max_pending_bytes: 4096,
+                client_channel_capacity: 2,
+                replay_capacity_bytes: 4096,
+            },
+        );
+
+        let summary = match hub.create_session("alice", base_req()).await {
+            Ok(s) => s,
+            Err(err) => panic!("create failed: {err}"),
+        };
+        let mut client = match hub.attach("alice", &summary.id, false).await {
+            Ok(c) => c,
+            Err(err) => panic!("attach failed: {err}"),
+        };
+
+        // Drain initial Ready / PeerCount frames first.
+        while let Ok(Some(_)) =
+            tokio::time::timeout(Duration::from_millis(20), client.rx.recv()).await
+        {}
+
+        // Exhaust the 100-byte credit window, then queue 1,000 one-byte chunks while paused.
+        assert!(
+            backend
+                .push_pty_output(&summary.id, Bytes::from(vec![b'A'; 100]))
+                .await
+                .is_ok()
+        );
+        for _ in 0..1000 {
+            assert!(
+                backend
+                    .push_pty_output(&summary.id, Bytes::from_static(b"B"))
+                    .await
+                    .is_ok()
+            );
+        }
+
+        // Wait briefly for fan-out task to process all 1,000 1-byte chunks.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received.len() < 1100 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = match tokio::time::timeout(remaining, client.rx.recv()).await {
+                Ok(Some(f)) => f,
+                Ok(None) => panic!("client closed prematurely at {} bytes", received.len()),
+                Err(_) => panic!("client stalled at {}/1100 bytes", received.len()),
+            };
+            if let Frame::Output(data) = frame {
+                let len = u32::try_from(data.len()).unwrap_or(0);
+                received.extend_from_slice(&data);
+                if len > 0 {
+                    assert!(client.ack_flow(len).await.is_ok());
+                }
+            }
+        }
+        assert_eq!(received.len(), 1100);
+        assert!(received.starts_with(&[b'A'; 100]));
+        assert!(received.ends_with(&[b'B'; 1000]));
+
+        client.detach().await;
+    }
+
+    #[tokio::test]
+    async fn guarantees_exit_notification_and_clean_close_even_when_channel_is_full() {
+        let backend = Arc::new(FakeBackend::new());
+        let secrets = Arc::new(EnvAndEphemeralSecretStore::new());
+        let (audit, _) = AuditLogger::in_memory();
+
+        // Channel capacity = 1 so Ready immediately fills the outbound channel!
+        let hub = SessionHub::new(
+            backend.clone(),
+            test_catalog(),
+            secrets,
+            audit,
+            SessionHubConfig {
+                flow_window_bytes: 4096,
+                client_max_pending_bytes: 4096,
+                client_channel_capacity: 1,
+                replay_capacity_bytes: 4096,
+            },
+        );
+
+        let summary = match hub.create_session("alice", base_req()).await {
+            Ok(s) => s,
+            Err(err) => panic!("create failed: {err}"),
+        };
+        let mut client = match hub.attach("alice", &summary.id, false).await {
+            Ok(c) => c,
+            Err(err) => panic!("attach failed: {err}"),
+        };
+
+        // Without reading Ready (channel is full!), emit output and immediately trigger exit.
+        assert!(
+            backend
+                .push_pty_output(&summary.id, Bytes::from_static(b"final-line\n"))
+                .await
+                .is_ok()
+        );
+        assert!(backend.trigger_exit(&summary.id, 42).await.is_ok());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Now drain the client stream: must observe Output("final-line\n"), Exit(42), and then None!
+        let mut saw_output = Vec::new();
+        let mut saw_exit = None;
+        let mut saw_eof = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, client.rx.recv()).await {
+                Ok(Some(Frame::Output(bytes))) => saw_output.extend_from_slice(&bytes),
+                Ok(Some(Frame::Control(ControlMessage::Exit { code, .. }))) => {
+                    saw_exit = code;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    saw_eof = true;
+                    break;
+                }
+                Err(_) => panic!("timed out waiting for Exit/EOF after full channel"),
+            }
+        }
+
+        assert_eq!(saw_output, b"final-line\n");
+        assert_eq!(saw_exit, Some(42));
+        assert!(saw_eof);
+    }
+
+    #[tokio::test]
+    async fn retains_session_on_backend_remove_failure_and_succeeds_on_retry() {
+        let backend = Arc::new(FakeBackend::new());
+        let secrets = Arc::new(EnvAndEphemeralSecretStore::new());
+        let (audit, _) = AuditLogger::in_memory();
+
+        let hub = SessionHub::new(
+            backend.clone(),
+            test_catalog(),
+            secrets,
+            audit,
+            SessionHubConfig::default(),
+        );
+
+        let summary = match hub.create_session("alice", base_req()).await {
+            Ok(s) => s,
+            Err(err) => panic!("create failed: {err}"),
+        };
+
+        backend.fail_next_remove().await;
+        assert!(matches!(
+            hub.remove_session("alice", &summary.id).await,
+            Err(CoreError::Backend(_))
+        ));
+
+        // Session must remain visible and retryable after transient failure.
+        assert!(hub.get_session("alice", &summary.id).await.is_ok());
+        assert_eq!(hub.list_sessions("alice").await.len(), 1);
+
+        // Retry succeeds and removes the session cleanly.
+        assert!(hub.remove_session("alice", &summary.id).await.is_ok());
+        assert!(hub.list_sessions("alice").await.is_empty());
+        assert!(matches!(
+            hub.get_session("alice", &summary.id).await,
+            Err(CoreError::SessionNotFound(_))
+        ));
     }
 }

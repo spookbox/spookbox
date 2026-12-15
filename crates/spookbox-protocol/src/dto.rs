@@ -427,6 +427,12 @@ pub struct WorkspaceDiffEntry {
     /// Current guest SHA-256 hex digest (`None` for `deleted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_sha256: Option<String>,
+    /// Baseline sanitized Unix permission bits (`0o644` or `0o755`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_mode: Option<u32>,
+    /// Guest sanitized Unix permission bits (`0o644` or `0o755`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_mode: Option<u32>,
     /// Unified diff text (omitted for binary files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unified_diff: Option<String>,

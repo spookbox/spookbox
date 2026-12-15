@@ -627,7 +627,8 @@ pub fn unpack_sealed_archive(
 }
 
 /// Computes a structured diff and combined unified patch between the baseline
-/// workspace and the current guest workspace snapshot.
+/// workspace and the current guest workspace snapshot, including executable-mode
+/// changes (`0o644` <-> `0o755`).
 #[must_use]
 pub fn diff_workspace(
     session_id: &str,
@@ -652,7 +653,15 @@ pub fn diff_workspace(
 
         match (base_entry, guest_file) {
             (None, Some(guest)) => {
-                let (binary, unified) = render_file_diff(&path, b"", &guest.bytes);
+                let guest_mode = sanitize_file_mode(guest.mode);
+                let (binary, unified) = render_file_diff(
+                    &path,
+                    WorkspaceFileChangeKind::Added,
+                    None,
+                    Some(guest_mode),
+                    b"",
+                    &guest.bytes,
+                );
                 if let Some(ref patch) = unified {
                     combined_patch.push_str(patch);
                 }
@@ -661,16 +670,26 @@ pub fn diff_workspace(
                     kind: WorkspaceFileChangeKind::Added,
                     baseline_sha256: None,
                     guest_sha256: Some(guest.sha256.clone()),
+                    baseline_mode: None,
+                    guest_mode: Some(guest_mode),
                     unified_diff: unified,
                     binary,
                 });
             }
             (Some(base), None) => {
+                let base_mode = sanitize_file_mode(base.mode);
                 let old_bytes = baseline_contents
                     .get(&path)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let (binary, unified) = render_file_diff(&path, old_bytes, b"");
+                let (binary, unified) = render_file_diff(
+                    &path,
+                    WorkspaceFileChangeKind::Deleted,
+                    Some(base_mode),
+                    None,
+                    old_bytes,
+                    b"",
+                );
                 if let Some(ref patch) = unified {
                     combined_patch.push_str(patch);
                 }
@@ -679,16 +698,30 @@ pub fn diff_workspace(
                     kind: WorkspaceFileChangeKind::Deleted,
                     baseline_sha256: Some(base.sha256.clone()),
                     guest_sha256: None,
+                    baseline_mode: Some(base_mode),
+                    guest_mode: None,
                     unified_diff: unified,
                     binary,
                 });
             }
-            (Some(base), Some(guest)) if base.sha256 != guest.sha256 => {
+            (Some(base), Some(guest)) => {
+                let base_mode = sanitize_file_mode(base.mode);
+                let guest_mode = sanitize_file_mode(guest.mode);
+                if base.sha256 == guest.sha256 && base_mode == guest_mode {
+                    continue;
+                }
                 let old_bytes = baseline_contents
                     .get(&path)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let (binary, unified) = render_file_diff(&path, old_bytes, &guest.bytes);
+                let (binary, unified) = render_file_diff(
+                    &path,
+                    WorkspaceFileChangeKind::Modified,
+                    Some(base_mode),
+                    Some(guest_mode),
+                    old_bytes,
+                    &guest.bytes,
+                );
                 if let Some(ref patch) = unified {
                     combined_patch.push_str(patch);
                 }
@@ -697,11 +730,13 @@ pub fn diff_workspace(
                     kind: WorkspaceFileChangeKind::Modified,
                     baseline_sha256: Some(base.sha256.clone()),
                     guest_sha256: Some(guest.sha256.clone()),
+                    baseline_mode: Some(base_mode),
+                    guest_mode: Some(guest_mode),
                     unified_diff: unified,
                     binary,
                 });
             }
-            _ => {}
+            (None, None) => {}
         }
     }
 
@@ -717,8 +752,8 @@ pub fn diff_workspace(
 /// `cap_std::fs::Dir` (`openat2(RESOLVE_BENEATH)` / `O_NOFOLLOW`) I/O.
 ///
 /// - Rejects path traversal, symlinks, `.git/`, and denied secret paths BEFORE writing.
-/// - Detects host-side modifications since baseline and **fails closed** in
-///   [`WorkspaceApplyMode::Safe`] without modifying any host file.
+/// - Detects host-side content or executable-mode modifications since baseline and
+///   **fails closed** in [`WorkspaceApplyMode::Safe`] without modifying any host file.
 /// - Exports the unified patch without modifying host files in [`WorkspaceApplyMode::PatchOnly`].
 /// - Overrides host conflicts only when [`WorkspaceApplyMode::Force`] is explicitly requested.
 pub fn apply_workspace_changes(
@@ -754,17 +789,22 @@ pub fn apply_workspace_changes(
     for entry in &diff.entries {
         ensure_no_symlink_components(&root_dir, &entry.path)?;
 
-        let current_host_digest = read_confined_digest(&root_dir, &entry.path)?;
+        let current_host = read_confined_state(&root_dir, &entry.path)?;
         let has_conflict = match entry.kind {
-            WorkspaceFileChangeKind::Added => match current_host_digest {
+            WorkspaceFileChangeKind::Added => match current_host {
                 None => false,
-                Some(ref host_sha) => entry.guest_sha256.as_deref() != Some(host_sha.as_str()),
+                Some((ref host_sha, host_mode)) => {
+                    entry.guest_sha256.as_deref() != Some(host_sha.as_str())
+                        || entry.guest_mode != Some(host_mode)
+                }
             },
             WorkspaceFileChangeKind::Modified | WorkspaceFileChangeKind::Deleted => {
-                match (&entry.baseline_sha256, &current_host_digest) {
-                    (Some(base_sha), Some(host_sha)) => base_sha != host_sha,
-                    (Some(_), None) => true,
-                    (None, _) => true,
+                match (&entry.baseline_sha256, entry.baseline_mode, &current_host) {
+                    (Some(base_sha), Some(base_mode), Some((host_sha, host_mode))) => {
+                        base_sha != host_sha || base_mode != *host_mode
+                    }
+                    (Some(base_sha), None, Some((host_sha, _))) => base_sha != host_sha,
+                    _ => true,
                 }
             }
         };
@@ -847,8 +887,8 @@ fn ensure_no_symlink_components(root_dir: &Dir, rel_path: &str) -> Result<(), Co
     Ok(())
 }
 
-fn read_confined_digest(root_dir: &Dir, rel_path: &str) -> Result<Option<String>, CoreError> {
-    match root_dir.symlink_metadata(rel_path) {
+fn read_confined_state(root_dir: &Dir, rel_path: &str) -> Result<Option<(String, u32)>, CoreError> {
+    let host_mode = match root_dir.symlink_metadata(rel_path) {
         Ok(meta) => {
             if meta.is_symlink() {
                 return Err(CoreError::WorkspaceSecurity(format!(
@@ -860,15 +900,16 @@ fn read_confined_digest(root_dir: &Dir, rel_path: &str) -> Result<Option<String>
                     "non-regular file target rejected during apply: {rel_path}"
                 )));
             }
+            extract_unix_mode(&meta)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(CoreError::Io(err)),
-    }
+    };
 
     let mut file = root_dir.open(rel_path)?;
     let mut data = Vec::new();
     file.read_to_end(&mut data)?;
-    Ok(Some(sha256_hex(&data)))
+    Ok(Some((sha256_hex(&data), host_mode)))
 }
 
 fn write_confined_atomic(
@@ -893,16 +934,27 @@ fn write_confined_atomic(
         format!("{parent_dir}/{tmp_name}")
     };
 
+    let sanitized_mode = sanitize_file_mode(mode);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        opts.mode(sanitize_file_mode(mode));
+        opts.mode(sanitized_mode);
     }
 
     let mut file = root_dir.open_with(&tmp_rel, &opts)?;
+    #[cfg(unix)]
+    {
+        use cap_std::fs::{Permissions, PermissionsExt};
+        if let Err(err) = file.set_permissions(Permissions::from_mode(sanitized_mode)) {
+            drop(file);
+            let _ = root_dir.remove_file(&tmp_rel);
+            return Err(CoreError::Io(err));
+        }
+    }
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = root_dir.remove_file(&tmp_rel);
         return Err(CoreError::Io(err));
     }
@@ -917,7 +969,14 @@ fn write_confined_atomic(
     Ok(())
 }
 
-fn render_file_diff(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> (bool, Option<String>) {
+fn render_file_diff(
+    path: &str,
+    kind: WorkspaceFileChangeKind,
+    baseline_mode: Option<u32>,
+    guest_mode: Option<u32>,
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+) -> (bool, Option<String>) {
     let (Ok(old_text), Ok(new_text)) = (
         std::str::from_utf8(old_bytes),
         std::str::from_utf8(new_bytes),
@@ -928,10 +987,43 @@ fn render_file_diff(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> (bool, Op
         return (true, None);
     }
 
-    let diff = TextDiff::from_lines(old_text, new_text);
-    let mut udiff = diff.unified_diff();
-    udiff.header(&format!("a/{path}"), &format!("b/{path}"));
-    (false, Some(udiff.to_string()))
+    let mut patch = String::new();
+    patch.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    match kind {
+        WorkspaceFileChangeKind::Added => {
+            if let Some(m) = guest_mode {
+                patch.push_str(&format!("new file mode 100{m:03o}\n"));
+            }
+        }
+        WorkspaceFileChangeKind::Deleted => {
+            if let Some(m) = baseline_mode {
+                patch.push_str(&format!("deleted file mode 100{m:03o}\n"));
+            }
+        }
+        WorkspaceFileChangeKind::Modified => {
+            if let (Some(old_m), Some(new_m)) = (baseline_mode, guest_mode)
+                && old_m != new_m
+            {
+                patch.push_str(&format!(
+                    "old mode 100{old_m:03o}\nnew mode 100{new_m:03o}\n"
+                ));
+            }
+        }
+    }
+
+    if old_bytes != new_bytes {
+        let diff = TextDiff::from_lines(old_text, new_text);
+        let mut udiff = diff.unified_diff();
+        let (old_header, new_header) = match kind {
+            WorkspaceFileChangeKind::Added => ("/dev/null".to_owned(), format!("b/{path}")),
+            WorkspaceFileChangeKind::Deleted => (format!("a/{path}"), "/dev/null".to_owned()),
+            WorkspaceFileChangeKind::Modified => (format!("a/{path}"), format!("b/{path}")),
+        };
+        udiff.header(&old_header, &new_header);
+        patch.push_str(&udiff.to_string());
+    }
+
+    (false, Some(patch))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1179,6 +1271,80 @@ mod tests {
                 fs::read_to_string(&victim).ok().as_deref(),
                 Some("untouched")
             );
+        }
+    }
+
+    #[test]
+    fn mode_only_changes_are_diffed_and_applied_and_deleted_patches_use_dev_null() {
+        let dir = match TempDir::new() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let root = dir.path();
+        assert!(fs::write(root.join("run.sh"), "#!/bin/sh\necho hi\n").is_ok());
+        assert!(fs::write(root.join("remove_me.txt"), "bye\n").is_ok());
+
+        let packed = match pack_sealed_workspace(root, &WorkspaceLimits::default()) {
+            Ok(p) => p,
+            Err(err) => panic!("pack failed: {err}"),
+        };
+
+        let mut guest_files =
+            match unpack_sealed_archive(&packed.archive_zst, &WorkspaceLimits::default()) {
+                Ok(f) => f,
+                Err(err) => panic!("unpack failed: {err}"),
+            };
+
+        // Guest marks run.sh executable (content unchanged), deletes remove_me.txt, and adds fresh.txt.
+        if let Some(script) = guest_files.get_mut("run.sh") {
+            script.mode = 0o755;
+        }
+        guest_files.remove("remove_me.txt");
+        guest_files.insert(
+            "fresh.txt".to_owned(),
+            UnpackedFile::from_bytes(b"hello\n".to_vec(), 0o644),
+        );
+
+        let diff = diff_workspace(
+            "sess-mode",
+            &packed.manifest,
+            &packed.baseline_contents,
+            &guest_files,
+        );
+        assert_eq!(diff.entries.len(), 3);
+        let script_entry = diff.entries.iter().find(|e| e.path == "run.sh");
+        assert!(script_entry.is_some_and(|e| {
+            e.kind == WorkspaceFileChangeKind::Modified
+                && e.baseline_mode == Some(0o644)
+                && e.guest_mode == Some(0o755)
+        }));
+        assert!(diff.patch.contains("old mode 100644\nnew mode 100755\n"));
+        assert!(diff.patch.contains("--- a/remove_me.txt\n+++ /dev/null\n"));
+        assert!(diff.patch.contains("--- /dev/null\n+++ b/fresh.txt\n"));
+
+        // Safe apply transfers the executable bit and removes the deleted file.
+        let apply_res = match apply_workspace_changes(
+            root,
+            &packed.manifest,
+            &packed.baseline_contents,
+            &guest_files,
+            WorkspaceApplyMode::Safe,
+        ) {
+            Ok(r) => r,
+            Err(err) => panic!("apply failed: {err}"),
+        };
+        assert!(apply_res.applied);
+        assert!(!root.join("remove_me.txt").exists());
+        assert!(root.join("fresh.txt").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = match fs::metadata(root.join("run.sh")) {
+                Ok(m) => m,
+                Err(err) => panic!("stat failed: {err}"),
+            };
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
         }
     }
 }

@@ -28,6 +28,30 @@ spookbox-core = { path = "crates/spookbox-core" }
 spookbox-gateway = { path = "crates/spookbox-gateway" }
 # Exact pin matching wasm-bindgen-cli 0.2.130 in CI and local builds.
 wasm-bindgen = "=0.2.130"
+async-trait = "0.1"
+bytes = "1"
+cap-std = "4"
+globset = "0.4"
+hex = "0.4"
+ignore = "0.4"
+jiff = { version = "1", features = ["serde"] }
+# Disable default `download-binaries` so Cargo never fetches host binaries during build.rs.
+microsandbox = { version = "0.8.4", default-features = false, features = ["net"] }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = "3"
+sha2 = "0.11"
+similar = "3"
+subtle = "2"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+toml = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+zstd = "0.14"
 
 [workspace.lints.rust]
 # ANSSI Rust Guide [RUST R10]: forbid unsafe across all core crates.

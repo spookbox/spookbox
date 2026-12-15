@@ -44,6 +44,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p spookbox-core --no-default-features --features cloud --locked -- -D warnings
           cargo clippy -p spookbox-protocol-wasm --target wasm32-unknown-unknown --locked -- -D warnings
           cargo test --workspace --locked
           cargo deny check

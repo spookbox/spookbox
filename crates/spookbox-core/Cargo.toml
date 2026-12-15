@@ -8,8 +8,38 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["local", "cloud"]
+local = ["microsandbox/local"]
+cloud = ["microsandbox/cloud"]
+
 [dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+cap-std.workspace = true
+globset.workspace = true
+hex.workspace = true
+ignore.workspace = true
+jiff.workspace = true
+microsandbox.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+sha2.workspace = true
+similar.workspace = true
 spookbox-protocol.workspace = true
+subtle.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

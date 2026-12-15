@@ -1,38 +1,33 @@
-//! Wire protocol constants and starter types for Spookbox.
+//! Shared pure-Rust wire protocol, credit-based flow control, streaming OSC 52
+//! clipboard-read filter, and REST JSON DTOs for Spookbox.
+//!
+//! This crate has zero HTTP, VM, OS, or `wasm-bindgen` dependencies and enforces
+//! `#![forbid(unsafe_code)]` via the workspace lint configuration.
+
+pub mod dto;
+pub mod error;
+pub mod flow;
+pub mod frames;
+pub mod osc52;
+
+pub use dto::{
+    CreateSessionRequest, ErrorResponse, HealthResponse, NetMode, SecretMappingSpec,
+    SecretViolationPolicy, SessionStatus, SessionSummary, TemplateSpec, WorkspaceApplyMode,
+    WorkspaceApplyResult, WorkspaceDiffEntry, WorkspaceDiffResponse, WorkspaceFileChangeKind,
+    WorkspaceSource, validate_host_pattern,
+};
+pub use error::ProtocolError;
+pub use flow::{
+    DEFAULT_ACK_THRESHOLD_BYTES, DEFAULT_FLOW_WINDOW_BYTES, MAX_FLOW_WINDOW_BYTES,
+    ReceiverFlowControl, SenderFlowControl,
+};
+pub use frames::{
+    ControlMessage, Frame, FrameTag, MAX_CONTROL_PAYLOAD_BYTES, MAX_DATA_PAYLOAD_BYTES, PtySignal,
+};
+pub use osc52::Osc52Filter;
 
 /// Current wire protocol version.
 pub const PROTOCOL_VERSION: u8 = 1;
-
-/// Default credit-based flow-control window (256 KiB).
-pub const DEFAULT_FLOW_WINDOW_BYTES: u32 = 256 * 1024;
-
-/// Binary WebSocket frame tags (`0x00`–`0x05`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FrameTag {
-    Output = 0x00,
-    Input = 0x01,
-    Resize = 0x02,
-    FlowAck = 0x03,
-    Signal = 0x04,
-    Control = 0x05,
-}
-
-impl FrameTag {
-    /// Parses a 1-byte wire tag into a [`FrameTag`].
-    #[must_use]
-    pub const fn from_byte(byte: u8) -> Option<Self> {
-        match byte {
-            0x00 => Some(Self::Output),
-            0x01 => Some(Self::Input),
-            0x02 => Some(Self::Resize),
-            0x03 => Some(Self::FlowAck),
-            0x04 => Some(Self::Signal),
-            0x05 => Some(Self::Control),
-            _ => None,
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

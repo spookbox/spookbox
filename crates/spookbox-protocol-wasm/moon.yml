@@ -1,0 +1,21 @@
+$schema: "https://moonrepo.dev/schemas/project.json"
+
+id: "spookbox-protocol-wasm"
+language: "rust"
+layer: "library"
+
+tasks:
+  build:
+    command: "python3 ../../scripts/build_protocol_wasm.py"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/crates/spookbox-protocol/Cargo.toml"
+      - "/crates/spookbox-protocol/src/**/*"
+      - "/scripts/build_protocol_wasm.py"
+    outputs:
+      - "/apps/web/src/generated/protocol/spookbox_protocol.js"
+      - "/apps/web/src/generated/protocol/spookbox_protocol.d.ts"
+      - "/apps/web/public/wasm/spookbox-protocol.wasm"

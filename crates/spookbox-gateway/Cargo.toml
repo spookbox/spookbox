@@ -1,0 +1,16 @@
+[package]
+name = "spookbox-gateway"
+description = "12-factor axum HTTP/WS gateway serving the Spookbox browser workspace and PTY bridge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+spookbox-core.workspace = true
+spookbox-protocol.workspace = true
+
+[lints]
+workspace = true

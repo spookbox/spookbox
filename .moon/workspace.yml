@@ -1,0 +1,11 @@
+$schema: "https://moonrepo.dev/schemas/workspace.json"
+
+projects:
+  - "crates/*"
+  - "apps/*"
+
+vcs:
+  defaultBranch: "main"
+  provider: "github"
+
+versionConstraint: ">=2.6.5"

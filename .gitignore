@@ -1,0 +1,36 @@
+# Secrets and derived credentials - never commit
+.env
+.env.*
+!.env.example
+*.secret
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.kubeconfig
+kubeconfig*
+*.tfstate
+*.tfstate.*
+secrets/
+
+# Sensitive local outputs (named in the README structure map)
+private/
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/*.local
+*.swp
+
+# Rust, Moon, Bun, and generated WASM build outputs
+target/
+node_modules/
+dist/
+coverage/
+.moon/cache/
+apps/web/src/generated/
+apps/web/public/wasm/
+__pycache__/
+*.pyc

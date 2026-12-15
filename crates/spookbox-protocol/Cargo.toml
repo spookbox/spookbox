@@ -1,0 +1,12 @@
+[package]
+name = "spookbox-protocol"
+description = "Wire protocol, FlowAck credit controller, OSC 52 filter, and REST DTOs for Spookbox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

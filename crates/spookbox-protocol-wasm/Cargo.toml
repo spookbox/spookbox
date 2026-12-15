@@ -1,0 +1,27 @@
+[package]
+name = "spookbox-protocol-wasm"
+description = "Thin wasm-bindgen cdylib bridge exposing spookbox-protocol to apps/web."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+spookbox-protocol.workspace = true
+wasm-bindgen.workspace = true
+
+[lints.rust]
+# Isolate macro-generated wasm-bindgen FFI glue in this thin crate while keeping core crates forbid(unsafe_code).
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+mem_forget = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"

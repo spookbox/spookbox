@@ -1,0 +1,35 @@
+$schema: "https://moonrepo.dev/schemas/project.json"
+
+id: "web"
+language: "typescript"
+layer: "application"
+
+dependsOn:
+  - "spookbox-protocol-wasm"
+
+tasks:
+  typecheck:
+    command: "bun run typecheck"
+    deps:
+      - "spookbox-protocol-wasm:build"
+    inputs:
+      - "src/**/*"
+      - "tsconfig.json"
+      - "/tsconfig.base.json"
+  test:
+    command: "bun run test"
+    deps:
+      - "spookbox-protocol-wasm:build"
+    inputs:
+      - "src/**/*"
+      - "public/wasm/spookbox-protocol.wasm"
+  build:
+    command: "bun run build"
+    deps:
+      - "spookbox-protocol-wasm:build"
+    inputs:
+      - "src/**/*"
+      - "package.json"
+      - "tsconfig.json"
+    outputs:
+      - "dist"

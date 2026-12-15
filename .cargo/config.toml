@@ -1,0 +1,3 @@
+[registry]
+# Enforce a 7-day minimum publish age on newly resolved crates.io releases (Cargo 1.100+).
+global-min-publish-age = "7 days"

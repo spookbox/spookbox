@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/spookbox-protocol",
+  "crates/spookbox-protocol-wasm",
+  "crates/spookbox-core",
+  "crates/spookbox-gateway",
+  "crates/spookbox-cli",
+]
+# Keep native builds pure rlib/bin; build spookbox-protocol-wasm explicitly for wasm32-unknown-unknown.
+default-members = [
+  "crates/spookbox-protocol",
+  "crates/spookbox-core",
+  "crates/spookbox-gateway",
+  "crates/spookbox-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+repository = "https://github.com/spookbox/spookbox"
+
+[workspace.dependencies]
+spookbox-protocol = { path = "crates/spookbox-protocol" }
+spookbox-core = { path = "crates/spookbox-core" }
+spookbox-gateway = { path = "crates/spookbox-gateway" }
+# Exact pin matching wasm-bindgen-cli 0.2.130 in CI and local builds.
+wasm-bindgen = "=0.2.130"
+
+[workspace.lints.rust]
+# ANSSI Rust Guide [RUST R10]: forbid unsafe across all core crates.
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# ANSSI Rust Guide [RUST R14, R15, R18]: prevent panics on untrusted input and mem::forget leaks.
+mem_forget = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"

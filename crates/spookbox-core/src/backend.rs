@@ -16,10 +16,14 @@ use spookbox_protocol::{
     PtySignal, SecretMappingSpec, SecretViolationPolicy, WorkspaceSource, validate_host_pattern,
 };
 use tokio::sync::{Mutex, RwLock, mpsc};
+use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::network::{EgressConfig, configure_sandbox_network};
 use crate::secrets::{ResolvedSecret, SecretValue};
+use crate::workspace::{
+    UnpackedFile, WorkspaceLimits, pack_in_memory_archive, unpack_sealed_archive,
+};
 
 /// Environment variable name holding the opaque placeholder for proxy-injected Git auth.
 pub const GIT_CREDENTIAL_ENV_VAR: &str = "SPOOKBOX_GIT_TOKEN";
@@ -137,6 +141,21 @@ pub trait SandboxBackend: Send + Sync {
         cols: u16,
         rows: u16,
     ) -> Result<SpawnedPty, CoreError>;
+
+    /// Extracts a validated `tar.zst` archive into `workdir` inside the guest.
+    async fn upload_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        archive_zst: Bytes,
+    ) -> Result<(), CoreError>;
+
+    /// Archives the current contents of `workdir` inside the guest as a `tar.zst` payload.
+    async fn download_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+    ) -> Result<Bytes, CoreError>;
 
     /// Gracefully stops a running sandbox without necessarily deleting persisted state.
     async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError>;
@@ -517,6 +536,73 @@ impl SandboxBackend for MicrosandboxBackend {
         })
     }
 
+    async fn upload_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        archive_zst: Bytes,
+    ) -> Result<(), CoreError> {
+        let tmp_path = format!("/tmp/.spookbox-ws-in-{}.tar.zst", Uuid::new_v4().simple());
+        self.write_file(sandbox_id, &tmp_path, archive_zst).await?;
+        let args = vec![
+            "-c".to_owned(),
+            "set -eu; trap 'rm -f \"$2\"' EXIT; mkdir -p \"$1\"; tar --zstd -xf \"$2\" -C \"$1\""
+                .to_owned(),
+            "_".to_owned(),
+            workdir.to_owned(),
+            tmp_path,
+        ];
+        let res = self
+            .exec_command(sandbox_id, "sh", &args, "/", &BTreeMap::new())
+            .await?;
+        if res.exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            return Err(CoreError::Backend(format!(
+                "guest workspace extract failed (exit {}): {}",
+                res.exit_code,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn download_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+    ) -> Result<Bytes, CoreError> {
+        let tmp_path = format!("/tmp/.spookbox-ws-out-{}.tar.zst", Uuid::new_v4().simple());
+        let args = vec![
+            "-c".to_owned(),
+            "set -eu; mkdir -p \"$1\"; tar --zstd --exclude=.git --exclude=.git/* -cf \"$2\" -C \"$1\" ."
+                .to_owned(),
+            "_".to_owned(),
+            workdir.to_owned(),
+            tmp_path.clone(),
+        ];
+        let res = self
+            .exec_command(sandbox_id, "sh", &args, "/", &BTreeMap::new())
+            .await?;
+        if res.exit_code != 0 {
+            let cleanup_args = vec!["-f".to_owned(), tmp_path];
+            let _ = self
+                .exec_command(sandbox_id, "rm", &cleanup_args, "/", &BTreeMap::new())
+                .await;
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            return Err(CoreError::Backend(format!(
+                "guest workspace archive failed (exit {}): {}",
+                res.exit_code,
+                stderr.trim()
+            )));
+        }
+        let data = self.read_file(sandbox_id, &tmp_path).await;
+        let cleanup_args = vec!["-f".to_owned(), tmp_path];
+        let _ = self
+            .exec_command(sandbox_id, "rm", &cleanup_args, "/", &BTreeMap::new())
+            .await;
+        data
+    }
+
     async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {
         let sb = self.resolve_sandbox(sandbox_id).await?;
         sb.stop()
@@ -566,6 +652,7 @@ pub struct RecordedCommand {
 struct FakeSandboxState {
     spec: CreateSandboxSpec,
     files: BTreeMap<String, Bytes>,
+    file_modes: BTreeMap<String, u32>,
     stopped: bool,
     pty_tx: Option<mpsc::Sender<SandboxPtyEvent>>,
     inputs: Vec<Vec<u8>>,
@@ -701,6 +788,42 @@ impl FakeBackend {
         let guard = self.sandboxes.read().await;
         guard.get(sandbox_id).map(|s| s.spec.clone())
     }
+
+    /// Writes or updates a virtual file under the sandbox's `workdir` for offline diff/download tests.
+    pub async fn write_workspace_file(
+        &self,
+        sandbox_id: &str,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        mode: u32,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.sandboxes.write().await;
+        let state = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+        let base = state.spec.workdir.trim_end_matches('/');
+        let full = format!("{base}/{}", rel_path.trim_start_matches('/'));
+        state.files.insert(full.clone(), Bytes::from(bytes));
+        state.file_modes.insert(full, mode);
+        Ok(())
+    }
+
+    /// Deletes a virtual file under the sandbox's `workdir` for offline diff/download tests.
+    pub async fn remove_workspace_file(
+        &self,
+        sandbox_id: &str,
+        rel_path: &str,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.sandboxes.write().await;
+        let state = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+        let base = state.spec.workdir.trim_end_matches('/');
+        let full = format!("{base}/{}", rel_path.trim_start_matches('/'));
+        state.files.remove(&full);
+        state.file_modes.remove(&full);
+        Ok(())
+    }
 }
 
 struct FakePtyControl {
@@ -768,6 +891,7 @@ impl SandboxBackend for FakeBackend {
             FakeSandboxState {
                 spec,
                 files: BTreeMap::new(),
+                file_modes: BTreeMap::new(),
                 stopped: false,
                 pty_tx: None,
                 inputs: Vec::new(),
@@ -858,6 +982,55 @@ impl SandboxBackend for FakeBackend {
             }),
             events: rx,
         })
+    }
+
+    async fn upload_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        archive_zst: Bytes,
+    ) -> Result<(), CoreError> {
+        let unpacked = unpack_sealed_archive(&archive_zst, &WorkspaceLimits::default())?;
+        let prefix = format!("{}/", workdir.trim_end_matches('/'));
+        let mut guard = self.sandboxes.write().await;
+        let state = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+        state.files.retain(|k, _| !k.starts_with(&prefix));
+        state.file_modes.retain(|k, _| !k.starts_with(&prefix));
+        for (rel, file) in unpacked {
+            let full = format!("{prefix}{rel}");
+            state.files.insert(full.clone(), Bytes::from(file.bytes));
+            state.file_modes.insert(full, file.mode);
+        }
+        Ok(())
+    }
+
+    async fn download_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+    ) -> Result<Bytes, CoreError> {
+        let prefix = format!("{}/", workdir.trim_end_matches('/'));
+        let files = {
+            let guard = self.sandboxes.read().await;
+            let state = guard
+                .get(sandbox_id)
+                .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+            let mut map = BTreeMap::new();
+            for (full, data) in &state.files {
+                if let Some(rel) = full.strip_prefix(&prefix) {
+                    let mode = state.file_modes.get(full).copied().unwrap_or(0o644);
+                    map.insert(
+                        rel.to_owned(),
+                        UnpackedFile::from_bytes(data.to_vec(), mode),
+                    );
+                }
+            }
+            map
+        };
+        let archive = pack_in_memory_archive(&files, &WorkspaceLimits::default())?;
+        Ok(Bytes::from(archive))
     }
 
     async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {

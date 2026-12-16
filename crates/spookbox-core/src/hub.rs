@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use jiff::Timestamp;
 use spookbox_protocol::{
     ControlMessage, CreateSessionRequest, DEFAULT_FLOW_WINDOW_BYTES, Frame, MAX_DATA_PAYLOAD_BYTES,
     NetMode, Osc52Filter, PROTOCOL_VERSION, PtySignal, SenderFlowControl, SessionStatus,
-    SessionSummary, WorkspaceSource,
+    SessionSummary, WorkspaceDiffResponse, WorkspaceSource,
 };
 use tokio::sync::{Mutex, RwLock, mpsc};
 use uuid::Uuid;
@@ -23,10 +24,15 @@ use crate::error::CoreError;
 use crate::replay::{DEFAULT_REPLAY_CAPACITY_BYTES, RingBufferReplay, TerminalReplay};
 use crate::secrets::{SecretStore, resolve_secret_mappings};
 use crate::templates::TemplateCatalog;
-use crate::workspace::WorkspaceManifest;
+use crate::workspace::{
+    ManifestEntry, WorkspaceLimits, WorkspaceManifest, diff_workspace, pack_in_memory_archive,
+    unpack_sealed_archive,
+};
 
-/// Default maximum buffered outbound bytes per attached client before eviction (1 MiB).
-pub const DEFAULT_CLIENT_MAX_PENDING_BYTES: usize = 1024 * 1024;
+/// Default maximum buffered outbound bytes per attached client before eviction (8 MiB).
+/// Allows healthy live browser clients to absorb large bursts (e.g., 200k-line ~4 MiB floods)
+/// under 256 KiB `FlowAck` pacing while still evicting genuinely stalled consumers cleanly.
+pub const DEFAULT_CLIENT_MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default outbound frame channel depth per attached client.
 pub const DEFAULT_CLIENT_CHANNEL_CAPACITY: usize = 256;
@@ -256,6 +262,7 @@ struct SessionState {
     name: String,
     owner_id: String,
     sandbox_id: String,
+    workdir: String,
     template_id: Option<String>,
     image: String,
     net_mode: NetMode,
@@ -268,6 +275,7 @@ struct SessionState {
     replay: Box<dyn TerminalReplay>,
     osc52_filter: Osc52Filter,
     clients: BTreeMap<Uuid, AttachedClient>,
+    retired_flow_pauses: u64,
     baseline_manifest: Option<WorkspaceManifest>,
     baseline_contents: BTreeMap<String, Vec<u8>>,
 }
@@ -444,6 +452,135 @@ impl ClientAttachment {
 
     /// Detaches this client cleanly without stopping the underlying sandbox session.
     pub async fn detach(self) {
+        let (_, ctrl) = self.into_split();
+        ctrl.detach().await;
+    }
+
+    /// Splits this attachment into its outbound frame receiver and concurrent control handle.
+    #[must_use]
+    pub fn into_split(self) -> (mpsc::Receiver<Frame>, ClientControl) {
+        (
+            self.rx,
+            ClientControl {
+                client_id: self.client_id,
+                session_id: self.session_id,
+                read_only: self.read_only,
+                session: self.session,
+                audit: self.audit,
+                actor_id: self.actor_id,
+            },
+        )
+    }
+}
+
+/// Control half of a split [`ClientAttachment`] for concurrent inbound WS/CLI handling.
+pub struct ClientControl {
+    /// Unique identifier for this client attachment.
+    pub client_id: Uuid,
+    /// Target session identifier.
+    pub session_id: String,
+    /// Whether this client is a read-only observer.
+    pub read_only: bool,
+    session: Arc<Mutex<SessionState>>,
+    audit: AuditLogger,
+    actor_id: String,
+}
+
+impl ClientControl {
+    /// Sends stdin bytes from this client to the guest PTY (rejected for `--readonly` observers).
+    pub async fn send_input(&self, data: &[u8]) -> Result<(), CoreError> {
+        if self.read_only {
+            return Err(CoreError::Forbidden(
+                "read-only observer cannot write to PTY stdin".to_owned(),
+            ));
+        }
+        let pty = {
+            let guard = self.session.lock().await;
+            if !guard.clients.contains_key(&self.client_id) {
+                return Err(CoreError::Forbidden(
+                    "client attachment is closed".to_owned(),
+                ));
+            }
+            guard.pty_control.clone()
+        };
+        let pty = pty.ok_or_else(|| CoreError::Backend("session PTY is not running".to_owned()))?;
+        pty.write_stdin(data).await
+    }
+
+    /// Resizes the guest PTY (last-active-writer wins; rejected for `--readonly` observers).
+    pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), CoreError> {
+        if self.read_only {
+            return Err(CoreError::Forbidden(
+                "read-only observer cannot resize PTY".to_owned(),
+            ));
+        }
+        if cols == 0 || rows == 0 {
+            return Err(CoreError::InvalidConfig(
+                "terminal cols and rows must be >= 1".to_owned(),
+            ));
+        }
+        let pty = {
+            let mut guard = self.session.lock().await;
+            if !guard.clients.contains_key(&self.client_id) {
+                return Err(CoreError::Forbidden(
+                    "client attachment is closed".to_owned(),
+                ));
+            }
+            guard.last_dims = (cols, rows);
+            guard.pty_control.clone()
+        };
+        let pty = pty.ok_or_else(|| CoreError::Backend("session PTY is not running".to_owned()))?;
+        pty.resize(cols, rows).await
+    }
+
+    /// Forwards a POSIX signal to the guest PTY (rejected for `--readonly` observers).
+    pub async fn send_signal(&self, sig: PtySignal) -> Result<(), CoreError> {
+        if self.read_only {
+            return Err(CoreError::Forbidden(
+                "read-only observer cannot signal guest process".to_owned(),
+            ));
+        }
+        let pty = {
+            let guard = self.session.lock().await;
+            if !guard.clients.contains_key(&self.client_id) {
+                return Err(CoreError::Forbidden(
+                    "client attachment is closed".to_owned(),
+                ));
+            }
+            guard.pty_control.clone()
+        };
+        let pty = pty.ok_or_else(|| CoreError::Backend("session PTY is not running".to_owned()))?;
+        pty.signal(sig).await
+    }
+
+    /// Processes a `FlowAck` (`0x03`) frame from this client.
+    pub async fn ack_flow(&self, acked_bytes: u32) -> Result<(), CoreError> {
+        let mut guard = self.session.lock().await;
+        let outcome = {
+            let client = guard
+                .clients
+                .get_mut(&self.client_id)
+                .ok_or_else(|| CoreError::Forbidden("client attachment is closed".to_owned()))?;
+            client.apply_ack(acked_bytes)?
+        };
+        match outcome {
+            DrainOutcome::WaitChannel => {
+                if let Some(client) = guard.clients.get_mut(&self.client_id) {
+                    schedule_drain_if_needed(&self.session, self.client_id, client);
+                }
+            }
+            DrainOutcome::TerminalDelivered | DrainOutcome::Disconnected => {
+                if guard.clients.remove(&self.client_id).is_some() {
+                    guard.broadcast_peer_counts();
+                }
+            }
+            DrainOutcome::Idle => {}
+        }
+        Ok(())
+    }
+
+    /// Detaches this client cleanly without stopping the underlying sandbox session.
+    pub async fn detach(self) {
         {
             let mut guard = self.session.lock().await;
             guard.clients.remove(&self.client_id);
@@ -504,6 +641,12 @@ impl SessionHub {
     #[must_use]
     pub fn backend_kind(&self) -> &'static str {
         self.backend.kind()
+    }
+
+    /// Returns a handle to the hub's metadata-only audit logger.
+    #[must_use]
+    pub fn audit(&self) -> &AuditLogger {
+        &self.audit
     }
 
     /// Lists all templates currently loaded in the catalog.
@@ -608,6 +751,7 @@ impl SessionHub {
             name,
             owner_id: owner_id.to_owned(),
             sandbox_id,
+            workdir: launch.workdir,
             template_id: launch.template_id,
             image: launch.image,
             net_mode: launch.egress.mode,
@@ -620,6 +764,7 @@ impl SessionHub {
             replay: Box::new(RingBufferReplay::new(self.config.replay_capacity_bytes)),
             osc52_filter: Osc52Filter::new(),
             clients: BTreeMap::new(),
+            retired_flow_pauses: 0,
             baseline_manifest: None,
             baseline_contents: BTreeMap::new(),
         }));
@@ -682,6 +827,22 @@ impl SessionHub {
         Ok(guard.summary())
     }
 
+    /// Returns total `FlowAck` backpressure pause transitions observed across active and
+    /// retired clients attached to `session_id`.
+    pub async fn session_flow_pauses(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<u64, CoreError> {
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let guard = handle.lock().await;
+        let active: u64 = guard
+            .clients
+            .values()
+            .fold(0_u64, |acc, c| acc.saturating_add(c.flow.pause_count()));
+        Ok(guard.retired_flow_pauses.saturating_add(active))
+    }
+
     /// Records the sealed workspace baseline manifest and contents for `session_id`.
     pub async fn set_workspace_baseline(
         &self,
@@ -723,6 +884,123 @@ impl SessionHub {
             .baseline_manifest
             .clone()
             .map(|m| (m, guard.baseline_contents.clone())))
+    }
+
+    /// Validates, uploads, and records a sealed `tar.zst` workspace archive into `session_id`.
+    ///
+    /// Rejects path traversal, symlinks, denied secret paths, and decompression-limit violations
+    /// BEFORE forwarding bytes to the sandbox backend.
+    pub async fn upload_workspace(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        archive_zst: Bytes,
+        limits: &WorkspaceLimits,
+    ) -> Result<WorkspaceManifest, CoreError> {
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let unpacked = unpack_sealed_archive(&archive_zst, limits)?;
+        let sanitized_archive = pack_in_memory_archive(&unpacked, limits)?;
+
+        let (sandbox_id, workdir) = {
+            let guard = handle.lock().await;
+            (guard.sandbox_id.clone(), guard.workdir.clone())
+        };
+        self.backend
+            .upload_workspace_archive(&sandbox_id, &workdir, Bytes::from(sanitized_archive))
+            .await?;
+
+        let mut entries = BTreeMap::new();
+        let mut baseline_contents = BTreeMap::new();
+        for (path, file) in unpacked {
+            let size = u64::try_from(file.bytes.len()).unwrap_or(u64::MAX);
+            entries.insert(
+                path.clone(),
+                ManifestEntry {
+                    sha256: file.sha256,
+                    size,
+                    mode: file.mode,
+                },
+            );
+            baseline_contents.insert(path, file.bytes);
+        }
+        let manifest = WorkspaceManifest::from_entries(entries);
+        self.set_workspace_baseline(owner_id, session_id, manifest.clone(), baseline_contents)
+            .await?;
+        Ok(manifest)
+    }
+
+    /// Downloads and re-validates the current guest workspace as a sanitized `tar.zst` archive,
+    /// returning `(archive_zst, optional_baseline_digest)`.
+    pub async fn download_workspace(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        limits: &WorkspaceLimits,
+    ) -> Result<(Vec<u8>, Option<String>), CoreError> {
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let (sandbox_id, workdir, baseline_digest) = {
+            let guard = handle.lock().await;
+            (
+                guard.sandbox_id.clone(),
+                guard.workdir.clone(),
+                guard
+                    .baseline_manifest
+                    .as_ref()
+                    .map(|m| m.baseline_digest.clone()),
+            )
+        };
+        let raw = self
+            .backend
+            .download_workspace_archive(&sandbox_id, &workdir)
+            .await?;
+        // Re-validate and repack so a compromised guest cannot smuggle symlinks or secret files out.
+        let unpacked = unpack_sealed_archive(&raw, limits)?;
+        let sanitized = pack_in_memory_archive(&unpacked, limits)?;
+        Ok((sanitized, baseline_digest))
+    }
+
+    /// Computes a unified diff of the guest workspace against the recorded session baseline.
+    pub async fn diff_session_workspace(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        limits: &WorkspaceLimits,
+    ) -> Result<WorkspaceDiffResponse, CoreError> {
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let (sandbox_id, workdir, baseline_manifest, baseline_contents) = {
+            let guard = handle.lock().await;
+            let manifest = guard
+                .baseline_manifest
+                .clone()
+                .unwrap_or_else(|| WorkspaceManifest::from_entries(BTreeMap::new()));
+            (
+                guard.sandbox_id.clone(),
+                guard.workdir.clone(),
+                manifest,
+                guard.baseline_contents.clone(),
+            )
+        };
+        let raw = self
+            .backend
+            .download_workspace_archive(&sandbox_id, &workdir)
+            .await?;
+        let guest_files = unpack_sealed_archive(&raw, limits)?;
+        let diff = diff_workspace(
+            session_id,
+            &baseline_manifest,
+            &baseline_contents,
+            &guest_files,
+        );
+        let mut meta = BTreeMap::new();
+        meta.insert("changed_files".to_owned(), diff.entries.len().to_string());
+        self.audit.log(
+            AuditEventKind::WorkspaceDiffed,
+            owner_id,
+            Some(session_id),
+            "ok",
+            meta,
+        );
+        Ok(diff)
     }
 
     /// Attaches a new client (browser WS or CLI) to `session_id`, enforcing ownership,
@@ -1030,7 +1308,11 @@ fn fanout_chunk(
     let mut reasons = Vec::with_capacity(to_evict.len());
     if !to_evict.is_empty() {
         for (cid, reason) in to_evict {
-            guard.clients.remove(&cid);
+            if let Some(evicted) = guard.clients.remove(&cid) {
+                guard.retired_flow_pauses = guard
+                    .retired_flow_pauses
+                    .saturating_add(evicted.flow.pause_count());
+            }
             reasons.push(reason);
         }
         guard.broadcast_peer_counts();

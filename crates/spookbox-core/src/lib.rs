@@ -30,8 +30,8 @@ pub use backend::{
 };
 pub use error::CoreError;
 pub use hub::{
-    ClientAttachment, DEFAULT_CLIENT_CHANNEL_CAPACITY, DEFAULT_CLIENT_MAX_PENDING_BYTES,
-    SessionHub, SessionHubConfig,
+    ClientAttachment, ClientControl, DEFAULT_CLIENT_CHANNEL_CAPACITY,
+    DEFAULT_CLIENT_MAX_PENDING_BYTES, SessionHub, SessionHubConfig,
 };
 pub use network::{
     EgressConfig, build_network_policy, configure_sandbox_network, map_violation_action,

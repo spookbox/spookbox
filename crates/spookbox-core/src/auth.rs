@@ -62,6 +62,11 @@ pub trait AuthProvider: Send + Sync {
     fn verify_csrf(&self, expected: &SecretValue, presented: &str) -> bool {
         constant_time_str_eq(expected.expose(), presented)
     }
+
+    /// Revokes an active browser session cookie on logout (ANSSI `[WEB R31]`).
+    async fn revoke_session_cookie(&self, _cookie: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 struct ActiveCookieSession {
@@ -246,6 +251,10 @@ impl AuthProvider for SingleTenantAuthProvider {
             id: clean.to_owned(),
             display_name: clean.to_owned(),
         })
+    }
+
+    async fn revoke_session_cookie(&self, cookie: &str) -> Result<(), CoreError> {
+        self.revoke_cookie(cookie)
     }
 }
 

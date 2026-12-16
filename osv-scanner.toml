@@ -1,0 +1,33 @@
+# Time-bounded OSV-Scanner exceptions for upstream transitive advisories in microsandbox 0.8.4.
+# Every entry records the exact dependency path, exposure/mitigation analysis, owner, and revisit date.
+# Spookbox crates never depend directly on any of these crates.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+effectiveUntil = 2027-01-15
+reason = "curve25519-dalek 4.1.3 via x25519-dalek 2.0.1 -> age 0.11.5 -> microsandbox 0.8.4 (local). Unaffected: 4.1.3 bug requires nightly Rust + AVX-512 (we pin stable 1.100.0), x25519 x-only scalar mult is unaffected, and encrypted snapshots are unused in Phase 1. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0440"
+effectiveUntil = 2027-01-15
+reason = "astral-tokio-tar 0.6.4 (unmaintained informational) transitive via microsandbox/microsandbox-image/microsandbox-runtime 0.8.4 (local). Spookbox uses tar 0.4 directly; no security vulnerability reported. Revisit on microsandbox upgrade. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+effectiveUntil = 2027-01-15
+reason = "basic-toml 0.1.10 (unmaintained informational) transitive via i18n-config -> age 0.11.5 -> microsandbox 0.8.4 (local). Spookbox uses toml 1.x directly; no security vulnerability reported. Revisit on upstream upgrade. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+effectiveUntil = 2027-01-15
+reason = "bincode 2.0.1 (unmaintained informational) transitive via microsandbox-filesystem/msb_krun_devices -> microsandbox 0.8.4 (local). Unused directly by Spookbox; no security vulnerability reported. Revisit on microsandbox upgrade. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-01-15
+reason = "chrono 0.4.45 (unmaintained informational) transitive via microsandbox/microsandbox-protocol 0.8.4. Spookbox uses jiff 1.x directly; no security vulnerability reported. Revisit on microsandbox upgrade. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0173"
+effectiveUntil = 2027-01-15
+reason = "proc-macro-error2 2.0.1 (unmaintained informational, compile-time proc-macro only) transitive via i18n-embed-fl -> age 0.11.5 -> microsandbox 0.8.4 (local). No runtime surface or security vulnerability. Revisit on upstream upgrade. Owner: @kaaloo."

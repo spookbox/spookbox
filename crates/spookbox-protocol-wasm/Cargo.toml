@@ -12,6 +12,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+serde_json.workspace = true
 spookbox-protocol.workspace = true
 wasm-bindgen.workspace = true
 

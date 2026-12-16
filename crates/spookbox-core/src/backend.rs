@@ -150,11 +150,13 @@ pub trait SandboxBackend: Send + Sync {
         archive_zst: Bytes,
     ) -> Result<(), CoreError>;
 
-    /// Archives the current contents of `workdir` inside the guest as a `tar.zst` payload.
+    /// Archives the current contents of `workdir` inside the guest as a `tar.zst` payload,
+    /// enforcing a strict `max_bytes` transfer ceiling before materializing the archive on the host.
     async fn download_workspace_archive(
         &self,
         sandbox_id: &str,
         workdir: &str,
+        max_bytes: u64,
     ) -> Result<Bytes, CoreError>;
 
     /// Gracefully stops a running sandbox without necessarily deleting persisted state.
@@ -349,6 +351,57 @@ impl MicrosandboxBackend {
         guard.insert(sandbox_id.to_owned(), arc.clone());
         Ok(arc)
     }
+
+    async fn read_file_bounded(
+        &self,
+        sandbox_id: &str,
+        guest_path: &str,
+        max_bytes: u64,
+    ) -> Result<Bytes, CoreError> {
+        let sb = self.resolve_sandbox(sandbox_id).await?;
+        let fs = sb.fs();
+        let meta = fs
+            .stat(guest_path)
+            .await
+            .map_err(|err| CoreError::Backend(format!("guest stat failed: {err}")))?;
+        if meta.size > max_bytes {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "guest workspace archive exceeds transfer limit ({} > {max_bytes} bytes)",
+                meta.size
+            )));
+        }
+        let initial_cap = usize::try_from(meta.size.min(1024 * 1024)).unwrap_or(0);
+        let mut buf = Vec::with_capacity(initial_cap);
+        let mut stream = fs
+            .read_stream(guest_path)
+            .await
+            .map_err(|err| CoreError::Backend(format!("guest read stream failed: {err}")))?;
+        while let Some(chunk) = stream
+            .recv()
+            .await
+            .map_err(|err| CoreError::Backend(format!("guest read stream chunk failed: {err}")))?
+        {
+            accumulate_bounded_chunk(&mut buf, &chunk, max_bytes)?;
+        }
+        Ok(Bytes::from(buf))
+    }
+}
+
+fn accumulate_bounded_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: u64,
+) -> Result<(), CoreError> {
+    let current = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    let added = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+    let next = current.saturating_add(added);
+    if next > max_bytes {
+        return Err(CoreError::WorkspaceSecurity(format!(
+            "guest workspace archive exceeds transfer limit of {max_bytes} bytes"
+        )));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
 }
 
 struct MicrosandboxPtyControl {
@@ -570,6 +623,7 @@ impl SandboxBackend for MicrosandboxBackend {
         &self,
         sandbox_id: &str,
         workdir: &str,
+        max_bytes: u64,
     ) -> Result<Bytes, CoreError> {
         let tmp_path = format!("/tmp/.spookbox-ws-out-{}.tar.zst", Uuid::new_v4().simple());
         let args = vec![
@@ -595,7 +649,9 @@ impl SandboxBackend for MicrosandboxBackend {
                 stderr.trim()
             )));
         }
-        let data = self.read_file(sandbox_id, &tmp_path).await;
+        let data = self
+            .read_file_bounded(sandbox_id, &tmp_path, max_bytes)
+            .await;
         let cleanup_args = vec!["-f".to_owned(), tmp_path];
         let _ = self
             .exec_command(sandbox_id, "rm", &cleanup_args, "/", &BTreeMap::new())
@@ -1010,6 +1066,7 @@ impl SandboxBackend for FakeBackend {
         &self,
         sandbox_id: &str,
         workdir: &str,
+        max_bytes: u64,
     ) -> Result<Bytes, CoreError> {
         let prefix = format!("{}/", workdir.trim_end_matches('/'));
         let files = {
@@ -1030,6 +1087,12 @@ impl SandboxBackend for FakeBackend {
             map
         };
         let archive = pack_in_memory_archive(&files, &WorkspaceLimits::default())?;
+        let archive_len = u64::try_from(archive.len()).unwrap_or(u64::MAX);
+        if archive_len > max_bytes {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "guest workspace archive exceeds transfer limit ({archive_len} > {max_bytes} bytes)"
+            )));
+        }
         Ok(Bytes::from(archive))
     }
 
@@ -1062,6 +1125,63 @@ impl SandboxBackend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_stream_chunk_accumulator_enforces_transfer_cap() {
+        let mut buf = Vec::new();
+        assert!(accumulate_bounded_chunk(&mut buf, &[1u8; 64], 100).is_ok());
+        assert_eq!(buf.len(), 64);
+        assert!(accumulate_bounded_chunk(&mut buf, &[2u8; 36], 100).is_ok());
+        assert_eq!(buf.len(), 100);
+        let err = accumulate_bounded_chunk(&mut buf, &[3u8; 1], 100);
+        assert!(matches!(err, Err(CoreError::WorkspaceSecurity(_))));
+        assert_eq!(buf.len(), 100);
+    }
+
+    #[tokio::test]
+    async fn fake_backend_download_workspace_enforces_max_bytes_transfer_cap() {
+        let backend = FakeBackend::new();
+        let spec = CreateSandboxSpec {
+            sandbox_name: "sbx-cap".to_owned(),
+            image: "debian:bookworm-slim".to_owned(),
+            workdir: "/workspace".to_owned(),
+            egress: EgressConfig::default(),
+            env: BTreeMap::new(),
+            secrets: Vec::new(),
+            cpus: None,
+            memory_mib: None,
+        };
+        let id = match backend.create_sandbox(spec).await {
+            Ok(id) => id,
+            Err(err) => panic!("create failed: {err}"),
+        };
+
+        // Generate 8 KiB of incompressible pseudo-random bytes via xorshift64.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut blob = Vec::with_capacity(8 * 1024);
+        for _ in 0..(8 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            blob.push((state & 0xff) as u8);
+        }
+        assert!(
+            backend
+                .write_workspace_file(&id, "blob.bin", blob, 0o644)
+                .await
+                .is_ok()
+        );
+
+        let rejected = backend
+            .download_workspace_archive(&id, "/workspace", 1024)
+            .await;
+        assert!(matches!(rejected, Err(CoreError::WorkspaceSecurity(_))));
+
+        let allowed = backend
+            .download_workspace_archive(&id, "/workspace", 64 * 1024)
+            .await;
+        assert!(allowed.is_ok());
+    }
 
     #[tokio::test]
     async fn git_clone_initializer_uses_proxy_placeholder_and_never_embeds_raw_pat() {

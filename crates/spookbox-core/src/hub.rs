@@ -9,8 +9,8 @@ use bytes::Bytes;
 use jiff::Timestamp;
 use spookbox_protocol::{
     ControlMessage, CreateSessionRequest, DEFAULT_FLOW_WINDOW_BYTES, Frame, MAX_DATA_PAYLOAD_BYTES,
-    NetMode, Osc52Filter, PROTOCOL_VERSION, PtySignal, SenderFlowControl, SessionStatus,
-    SessionSummary, WorkspaceDiffResponse, WorkspaceSource,
+    NetMode, Osc52Filter, PROTOCOL_VERSION, ProtocolError, PtySignal, SenderFlowControl,
+    SessionStatus, SessionSummary, WorkspaceDiffResponse, WorkspaceSource,
 };
 use tokio::sync::{Mutex, RwLock, mpsc};
 use uuid::Uuid;
@@ -554,13 +554,20 @@ impl ClientControl {
     }
 
     /// Processes a `FlowAck` (`0x03`) frame from this client.
+    ///
+    /// A valid (`acked_bytes > 0`) acknowledgement arriving after the client entry
+    /// was already removed during terminal drain (e.g., after `ControlMessage::Exit`
+    /// or `ResyncRequired` was queued) is treated as a harmless no-op so the
+    /// transport writer can finish draining all queued frames cleanly.
     pub async fn ack_flow(&self, acked_bytes: u32) -> Result<(), CoreError> {
+        if acked_bytes == 0 {
+            return Err(CoreError::Protocol(ProtocolError::ZeroFlowAck));
+        }
         let mut guard = self.session.lock().await;
         let outcome = {
-            let client = guard
-                .clients
-                .get_mut(&self.client_id)
-                .ok_or_else(|| CoreError::Forbidden("client attachment is closed".to_owned()))?;
+            let Some(client) = guard.clients.get_mut(&self.client_id) else {
+                return Ok(());
+            };
             client.apply_ack(acked_bytes)?
         };
         match outcome {
@@ -951,7 +958,7 @@ impl SessionHub {
         };
         let raw = self
             .backend
-            .download_workspace_archive(&sandbox_id, &workdir)
+            .download_workspace_archive(&sandbox_id, &workdir, limits.max_archive_transfer_bytes())
             .await?;
         // Re-validate and repack so a compromised guest cannot smuggle symlinks or secret files out.
         let unpacked = unpack_sealed_archive(&raw, limits)?;
@@ -982,7 +989,7 @@ impl SessionHub {
         };
         let raw = self
             .backend
-            .download_workspace_archive(&sandbox_id, &workdir)
+            .download_workspace_archive(&sandbox_id, &workdir, limits.max_archive_transfer_bytes())
             .await?;
         let guest_files = unpack_sealed_archive(&raw, limits)?;
         let diff = diff_workspace(

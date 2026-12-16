@@ -1168,3 +1168,146 @@ async fn sealed_workspace_upload_diff_and_download_rejects_secrets_and_tracks_ch
         Some(uploaded.baseline_digest.as_str())
     );
 }
+
+#[tokio::test]
+async fn drains_terminal_output_and_exit_when_late_flow_ack_arrives_after_exit() {
+    let h = build_harness(false, SessionHubConfig::default());
+    let server = match GatewayServer::bind(
+        GatewayConfig {
+            backend: GatewayBackendKind::Fake,
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..GatewayConfig::default()
+        },
+        h.hub.clone(),
+        h.auth.clone(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => panic!("bind failed: {err}"),
+    };
+    let addr = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server
+            .serve_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let created = match h
+        .hub
+        .create_session(
+            "alice",
+            CreateSessionRequest {
+                template_id: Some("shell".to_owned()),
+                name: Some("exit-drain-ws".to_owned()),
+                image: None,
+                command: None,
+                net_mode: None,
+                allow_hosts: Vec::new(),
+                workspace: WorkspaceSource::Scratch,
+                env: BTreeMap::new(),
+                cols: Some(80),
+                rows: Some(24),
+            },
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => panic!("create session failed: {err}"),
+    };
+
+    let ws_url = format!("ws://{addr}/api/v1/sessions/{}/pty?ro=0", created.id);
+    let mut ws_req = match ws_url.into_client_request() {
+        Ok(r) => r,
+        Err(err) => panic!("ws request failed: {err}"),
+    };
+    ws_req.headers_mut().insert(
+        AUTHORIZATION,
+        match axum::http::HeaderValue::from_str(&format!("Bearer {}", h.bearer.expose())) {
+            Ok(v) => v,
+            Err(err) => panic!("auth header failed: {err}"),
+        },
+    );
+    let (mut ws, _) = match tokio_tungstenite::connect_async(ws_req).await {
+        Ok(pair) => pair,
+        Err(err) => panic!("ws connect failed: {err}"),
+    };
+
+    // Wait for initial Ready frame before triggering output + exit.
+    let first = match tokio::time::timeout(Duration::from_secs(3), ws.next()).await {
+        Ok(Some(Ok(WsMessage::Binary(raw)))) => match Frame::decode(&raw) {
+            Ok(f) => f,
+            Err(err) => panic!("frame decode failed: {err}"),
+        },
+        other => panic!("expected Ready binary frame, got {other:?}"),
+    };
+    assert!(matches!(
+        first,
+        Frame::Control(ControlMessage::Ready { .. })
+    ));
+
+    // Push final output immediately followed by process exit so the hub queues both
+    // frames and removes the client attachment before the client's in-flight FlowAck arrives.
+    assert!(
+        h.backend
+            .push_pty_output(&created.id, Bytes::from_static(b"FINAL_GOODBYE_OUTPUT\r\n"))
+            .await
+            .is_ok()
+    );
+    assert!(h.backend.trigger_exit(&created.id, 0).await.is_ok());
+
+    // Give the hub task a brief beat to enqueue Exit and drop the client entry.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Send a valid late in-flight FlowAck BEFORE draining the outbound frames from the socket.
+    let late_ack = match (Frame::FlowAck { bytes: 1024 }).encode() {
+        Ok(b) => b,
+        Err(err) => panic!("encode FlowAck failed: {err}"),
+    };
+    assert!(
+        ws.send(WsMessage::Binary(Bytes::from(late_ack)))
+            .await
+            .is_ok()
+    );
+
+    // Verify ALL final output and ControlMessage::Exit(0) still arrive intact without truncation.
+    let mut collected_output = Vec::new();
+    let mut saw_exit_zero = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+            Ok(Some(Ok(WsMessage::Binary(raw)))) => match Frame::decode(&raw) {
+                Ok(Frame::Output(chunk)) => collected_output.extend_from_slice(&chunk),
+                Ok(Frame::Control(ControlMessage::Exit { code: Some(0), .. })) => {
+                    saw_exit_zero = true;
+                    break;
+                }
+                Ok(Frame::Control(ControlMessage::Error { code, message })) => {
+                    panic!("unexpected control error on late FlowAck: {code}: {message}");
+                }
+                Ok(_) => {}
+                Err(err) => panic!("frame decode failed: {err}"),
+            },
+            Ok(Some(Ok(WsMessage::Close(_))) | None) => break,
+            Ok(Some(Err(err))) => panic!("ws read failed: {err}"),
+            Ok(Some(Ok(_))) => {}
+            Err(_) => break,
+        }
+    }
+
+    assert!(
+        String::from_utf8_lossy(&collected_output).contains("FINAL_GOODBYE_OUTPUT"),
+        "expected final output before close, got {:?}",
+        String::from_utf8_lossy(&collected_output)
+    );
+    assert!(
+        saw_exit_zero,
+        "expected ControlMessage::Exit(0) to drain cleanly despite late FlowAck"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = srv_handle.await;
+}

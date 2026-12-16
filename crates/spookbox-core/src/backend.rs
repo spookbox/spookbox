@@ -387,6 +387,25 @@ impl MicrosandboxBackend {
     }
 }
 
+/// POSIX shell script executed inside the guest to replace `workdir` (`$1`)
+/// contents with a validated `tar.zst` archive (`$2`).
+///
+/// Validates the archive with `tar --zstd -tf` BEFORE clearing `$1`, preserves
+/// the `$1` directory inode itself (so active PTY shells keep a valid CWD),
+/// removes stale files/dotfiles (including read-only subdirectories), and
+/// always deletes `$2` via `trap`.
+const GUEST_UPLOAD_WORKSPACE_SCRIPT: &str = concat!(
+    "set -eu; ",
+    "trap 'rm -f \"$2\"' EXIT; ",
+    "if [ -z \"$1\" ] || [ -z \"$(printf '%s' \"$1\" | tr -d '/')\" ]; then ",
+    "echo 'refusing to replace root or empty workdir' >&2; exit 2; fi; ",
+    "mkdir -p \"$1\"; ",
+    "tar --zstd -tf \"$2\" >/dev/null; ",
+    "find \"$1\" -mindepth 1 -maxdepth 1 -exec chmod -R u+w -- {} + 2>/dev/null || true; ",
+    "find \"$1\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; ",
+    "tar --zstd -xf \"$2\" -C \"$1\""
+);
+
 fn accumulate_bounded_chunk(
     buf: &mut Vec<u8>,
     chunk: &[u8],
@@ -595,14 +614,19 @@ impl SandboxBackend for MicrosandboxBackend {
         workdir: &str,
         archive_zst: Bytes,
     ) -> Result<(), CoreError> {
+        let trimmed = workdir.trim();
+        if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'/') {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "refusing to replace root or empty guest workdir: {workdir:?}"
+            )));
+        }
         let tmp_path = format!("/tmp/.spookbox-ws-in-{}.tar.zst", Uuid::new_v4().simple());
         self.write_file(sandbox_id, &tmp_path, archive_zst).await?;
         let args = vec![
             "-c".to_owned(),
-            "set -eu; trap 'rm -f \"$2\"' EXIT; mkdir -p \"$1\"; tar --zstd -xf \"$2\" -C \"$1\""
-                .to_owned(),
+            GUEST_UPLOAD_WORKSPACE_SCRIPT.to_owned(),
             "_".to_owned(),
-            workdir.to_owned(),
+            trimmed.to_owned(),
             tmp_path,
         ];
         let res = self
@@ -1125,6 +1149,157 @@ impl SandboxBackend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_upload_workspace_script_replaces_stale_files_and_protects_on_corrupt_archive() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+
+        fn write_plain_tar(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+            let file = match std::fs::File::create(path) {
+                Ok(f) => f,
+                Err(err) => panic!("create tar failed: {err}"),
+            };
+            let mut builder = tar::Builder::new(file);
+            for (rel, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(u64::try_from(bytes.len()).unwrap_or(0));
+                header.set_mode(0o644);
+                header.set_cksum();
+                assert!(builder.append_data(&mut header, rel, *bytes).is_ok());
+            }
+            assert!(builder.finish().is_ok());
+        }
+
+        // Verify production script uses --zstd for guest tar.zst transfers, then run the
+        // exact POSIX replacement logic against plain tar archives so the test stays
+        // self-contained even when the `zstd` CLI binary is absent on CI runners.
+        assert!(GUEST_UPLOAD_WORKSPACE_SCRIPT.contains("tar --zstd -tf \"$2\""));
+        assert!(GUEST_UPLOAD_WORKSPACE_SCRIPT.contains("tar --zstd -xf \"$2\" -C \"$1\""));
+        let plain_tar_script = GUEST_UPLOAD_WORKSPACE_SCRIPT.replace("--zstd ", "");
+
+        let dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let workdir = dir.path().join("workspace");
+        assert!(std::fs::create_dir_all(&workdir).is_ok());
+        let initial_ino = match std::fs::metadata(&workdir) {
+            Ok(m) => m.ino(),
+            Err(err) => panic!("stat workdir failed: {err}"),
+        };
+
+        // 1. Upload initial snapshot with regular file, dotfile, nested file, and leading-dash filename.
+        let tar1 = dir.path().join("snap1.tar");
+        write_plain_tar(
+            &tar1,
+            &[
+                ("README.md", b"v1\n"),
+                (".env.example", b"FOO=bar\n"),
+                ("sub/stale.txt", b"old\n"),
+                ("-dash file.txt", b"odd\n"),
+            ],
+        );
+        let status1 = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                workdir.to_string_lossy().as_ref(),
+                tar1.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh snap1 failed: {err}"),
+        };
+        assert!(status1.success());
+        assert!(!tar1.exists(), "trap must remove temporary archive");
+        assert!(workdir.join("sub/stale.txt").exists());
+        assert!(workdir.join(".env.example").exists());
+        assert!(workdir.join("-dash file.txt").exists());
+
+        // 2. Upload second snapshot omitting stale files -> all stale files/dotfiles removed, workdir inode preserved.
+        let tar2 = dir.path().join("snap2.tar");
+        write_plain_tar(&tar2, &[("README.md", b"v2\n"), ("fresh.txt", b"new\n")]);
+        let status2 = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                workdir.to_string_lossy().as_ref(),
+                tar2.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh snap2 failed: {err}"),
+        };
+        assert!(status2.success());
+        assert!(!tar2.exists());
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("README.md"))
+                .ok()
+                .as_deref(),
+            Some("v2\n")
+        );
+        assert!(workdir.join("fresh.txt").exists());
+        assert!(!workdir.join("sub").exists());
+        assert!(!workdir.join(".env.example").exists());
+        assert!(!workdir.join("-dash file.txt").exists());
+        let after_ino = match std::fs::metadata(&workdir) {
+            Ok(m) => m.ino(),
+            Err(err) => panic!("stat workdir after failed: {err}"),
+        };
+        assert_eq!(
+            initial_ino, after_ino,
+            "workdir directory inode must be preserved for running PTY shells"
+        );
+
+        // 3. Corrupt archive fails during tar -tf BEFORE wiping existing workdir contents.
+        let corrupt = dir.path().join("corrupt.tar");
+        assert!(std::fs::write(&corrupt, b"not-a-valid-tar-archive").is_ok());
+        let status3 = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                workdir.to_string_lossy().as_ref(),
+                corrupt.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh corrupt failed: {err}"),
+        };
+        assert!(!status3.success());
+        assert!(!corrupt.exists());
+        assert!(
+            workdir.join("fresh.txt").exists(),
+            "existing files must remain intact if incoming archive is corrupt"
+        );
+
+        // 4. Root or empty workdir is rejected cleanly with exit code 2.
+        let dummy = dir.path().join("dummy.tar");
+        write_plain_tar(&dummy, &[]);
+        let status_root = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                "/",
+                dummy.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh root guard failed: {err}"),
+        };
+        assert_eq!(status_root.code(), Some(2));
+        assert!(!dummy.exists());
+    }
 
     #[test]
     fn bounded_stream_chunk_accumulator_enforces_transfer_cap() {

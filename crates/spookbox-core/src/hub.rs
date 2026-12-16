@@ -276,6 +276,7 @@ struct SessionState {
     osc52_filter: Osc52Filter,
     clients: BTreeMap<Uuid, AttachedClient>,
     retired_flow_pauses: u64,
+    workspace_lock: Arc<Mutex<()>>,
     baseline_manifest: Option<WorkspaceManifest>,
     baseline_contents: BTreeMap<String, Vec<u8>>,
 }
@@ -772,6 +773,7 @@ impl SessionHub {
             osc52_filter: Osc52Filter::new(),
             clients: BTreeMap::new(),
             retired_flow_pauses: 0,
+            workspace_lock: Arc::new(Mutex::new(())),
             baseline_manifest: None,
             baseline_contents: BTreeMap::new(),
         }));
@@ -859,6 +861,25 @@ impl SessionHub {
         contents: BTreeMap<String, Vec<u8>>,
     ) -> Result<(), CoreError> {
         let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let workspace_lock = {
+            let guard = handle.lock().await;
+            guard.workspace_lock.clone()
+        };
+        let _ws_guard = workspace_lock.lock().await;
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        self.commit_workspace_baseline_locked(&handle, owner_id, session_id, manifest, contents)
+            .await;
+        Ok(())
+    }
+
+    async fn commit_workspace_baseline_locked(
+        &self,
+        handle: &Arc<Mutex<SessionState>>,
+        owner_id: &str,
+        session_id: &str,
+        manifest: WorkspaceManifest,
+        contents: BTreeMap<String, Vec<u8>>,
+    ) {
         let digest = manifest.baseline_digest.clone();
         let file_count = manifest.entries.len();
         {
@@ -876,7 +897,6 @@ impl SessionHub {
             "ok",
             meta,
         );
-        Ok(())
     }
 
     /// Retrieves the recorded sealed workspace baseline manifest and contents for `session_id`.
@@ -896,7 +916,8 @@ impl SessionHub {
     /// Validates, uploads, and records a sealed `tar.zst` workspace archive into `session_id`.
     ///
     /// Rejects path traversal, symlinks, denied secret paths, and decompression-limit violations
-    /// BEFORE forwarding bytes to the sandbox backend.
+    /// BEFORE forwarding bytes to the sandbox backend, and serializes guest replacement plus
+    /// baseline recording per session via `workspace_lock` so concurrent uploads never interleave.
     pub async fn upload_workspace(
         &self,
         owner_id: &str,
@@ -908,6 +929,14 @@ impl SessionHub {
         let unpacked = unpack_sealed_archive(&archive_zst, limits)?;
         let sanitized_archive = pack_in_memory_archive(&unpacked, limits)?;
 
+        let workspace_lock = {
+            let guard = handle.lock().await;
+            guard.workspace_lock.clone()
+        };
+        let _ws_guard = workspace_lock.lock().await;
+
+        // Re-verify session membership under `workspace_lock` before touching the guest.
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
         let (sandbox_id, workdir) = {
             let guard = handle.lock().await;
             (guard.sandbox_id.clone(), guard.workdir.clone())
@@ -931,8 +960,14 @@ impl SessionHub {
             baseline_contents.insert(path, file.bytes);
         }
         let manifest = WorkspaceManifest::from_entries(entries);
-        self.set_workspace_baseline(owner_id, session_id, manifest.clone(), baseline_contents)
-            .await?;
+        self.commit_workspace_baseline_locked(
+            &handle,
+            owner_id,
+            session_id,
+            manifest.clone(),
+            baseline_contents,
+        )
+        .await;
         Ok(manifest)
     }
 
@@ -944,6 +979,13 @@ impl SessionHub {
         session_id: &str,
         limits: &WorkspaceLimits,
     ) -> Result<(Vec<u8>, Option<String>), CoreError> {
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let workspace_lock = {
+            let guard = handle.lock().await;
+            guard.workspace_lock.clone()
+        };
+        let _ws_guard = workspace_lock.lock().await;
+
         let handle = self.get_authorized_handle(owner_id, session_id).await?;
         let (sandbox_id, workdir, baseline_digest) = {
             let guard = handle.lock().await;
@@ -973,6 +1015,13 @@ impl SessionHub {
         session_id: &str,
         limits: &WorkspaceLimits,
     ) -> Result<WorkspaceDiffResponse, CoreError> {
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let workspace_lock = {
+            let guard = handle.lock().await;
+            guard.workspace_lock.clone()
+        };
+        let _ws_guard = workspace_lock.lock().await;
+
         let handle = self.get_authorized_handle(owner_id, session_id).await?;
         let (sandbox_id, workdir, baseline_manifest, baseline_contents) = {
             let guard = handle.lock().await;
@@ -1800,5 +1849,193 @@ mod tests {
         assert_eq!(output, b"booting...\n");
         assert_eq!(saw_error.as_deref(), Some("spawn failed: ENOENT"));
         assert!(saw_eof);
+    }
+
+    #[tokio::test]
+    async fn serializes_concurrent_workspace_uploads_and_keeps_baseline_consistent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+
+        use crate::backend::{CommandResult, SpawnedPty};
+        use crate::workspace::UnpackedFile;
+
+        struct DelayedUploadBackend {
+            inner: FakeBackend,
+            in_flight: AtomicUsize,
+            max_concurrent: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl SandboxBackend for DelayedUploadBackend {
+            fn kind(&self) -> &'static str {
+                self.inner.kind()
+            }
+
+            async fn create_sandbox(&self, spec: CreateSandboxSpec) -> Result<String, CoreError> {
+                self.inner.create_sandbox(spec).await
+            }
+
+            async fn write_file(
+                &self,
+                sandbox_id: &str,
+                guest_path: &str,
+                data: Bytes,
+            ) -> Result<(), CoreError> {
+                self.inner.write_file(sandbox_id, guest_path, data).await
+            }
+
+            async fn read_file(
+                &self,
+                sandbox_id: &str,
+                guest_path: &str,
+            ) -> Result<Bytes, CoreError> {
+                self.inner.read_file(sandbox_id, guest_path).await
+            }
+
+            async fn exec_command(
+                &self,
+                sandbox_id: &str,
+                program: &str,
+                args: &[String],
+                cwd: &str,
+                env: &BTreeMap<String, String>,
+            ) -> Result<CommandResult, CoreError> {
+                self.inner
+                    .exec_command(sandbox_id, program, args, cwd, env)
+                    .await
+            }
+
+            async fn spawn_pty(
+                &self,
+                sandbox_id: &str,
+                command: &[String],
+                workdir: &str,
+                env: &BTreeMap<String, String>,
+                cols: u16,
+                rows: u16,
+            ) -> Result<SpawnedPty, CoreError> {
+                self.inner
+                    .spawn_pty(sandbox_id, command, workdir, env, cols, rows)
+                    .await
+            }
+
+            async fn upload_workspace_archive(
+                &self,
+                sandbox_id: &str,
+                workdir: &str,
+                archive_zst: Bytes,
+            ) -> Result<(), CoreError> {
+                let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let res = self
+                    .inner
+                    .upload_workspace_archive(sandbox_id, workdir, archive_zst)
+                    .await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                res
+            }
+
+            async fn download_workspace_archive(
+                &self,
+                sandbox_id: &str,
+                workdir: &str,
+                max_bytes: u64,
+            ) -> Result<Bytes, CoreError> {
+                self.inner
+                    .download_workspace_archive(sandbox_id, workdir, max_bytes)
+                    .await
+            }
+
+            async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {
+                self.inner.stop_sandbox(sandbox_id).await
+            }
+
+            async fn remove_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {
+                self.inner.remove_sandbox(sandbox_id).await
+            }
+        }
+
+        let backend = Arc::new(DelayedUploadBackend {
+            inner: FakeBackend::new(),
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+        });
+        let (audit, _sink) = AuditLogger::in_memory();
+        let hub = Arc::new(SessionHub::new(
+            backend.clone(),
+            test_catalog(),
+            Arc::new(EnvAndEphemeralSecretStore::new()),
+            audit,
+            SessionHubConfig::default(),
+        ));
+
+        let summary = match hub
+            .create_session(
+                "alice",
+                CreateSessionRequest {
+                    template_id: Some("shell".to_owned()),
+                    name: Some("concurrent-upload".to_owned()),
+                    image: None,
+                    command: None,
+                    net_mode: None,
+                    allow_hosts: Vec::new(),
+                    workspace: WorkspaceSource::Scratch,
+                    env: BTreeMap::new(),
+                    cols: Some(80),
+                    rows: Some(24),
+                },
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => panic!("create failed: {err}"),
+        };
+
+        let limits = WorkspaceLimits::default();
+        let mut files_a = BTreeMap::new();
+        files_a.insert(
+            "only_a.txt".to_owned(),
+            UnpackedFile::from_bytes(b"from A\n".to_vec(), 0o644),
+        );
+        let mut files_b = BTreeMap::new();
+        files_b.insert(
+            "only_b.txt".to_owned(),
+            UnpackedFile::from_bytes(b"from B\n".to_vec(), 0o644),
+        );
+        let arch_a = match pack_in_memory_archive(&files_a, &limits) {
+            Ok(b) => Bytes::from(b),
+            Err(err) => panic!("pack A failed: {err}"),
+        };
+        let arch_b = match pack_in_memory_archive(&files_b, &limits) {
+            Ok(b) => Bytes::from(b),
+            Err(err) => panic!("pack B failed: {err}"),
+        };
+
+        let (res_a, res_b) = tokio::join!(
+            hub.upload_workspace("alice", &summary.id, arch_a, &limits),
+            hub.upload_workspace("alice", &summary.id, arch_b, &limits),
+        );
+        assert!(res_a.is_ok());
+        assert!(res_b.is_ok());
+        assert_eq!(
+            backend.max_concurrent.load(Ordering::SeqCst),
+            1,
+            "concurrent workspace uploads must never overlap inside the guest"
+        );
+
+        let diff = match hub
+            .diff_session_workspace("alice", &summary.id, &limits)
+            .await
+        {
+            Ok(d) => d,
+            Err(err) => panic!("diff failed: {err}"),
+        };
+        assert!(
+            diff.entries.is_empty(),
+            "installed guest snapshot must match recorded baseline after concurrent uploads, got {:?}",
+            diff.entries
+        );
     }
 }

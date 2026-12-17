@@ -1,10 +1,12 @@
 # Pure-data declarative template for a minimal isolated shell sandbox.
-# Zero agent-specific behavior lives in Rust; customize or copy to ~/.config/spookbox/templates/.
+# Build the sync-capable BYO image (includes tar + zstd + git) with:
+#   docker build -f images/shell.Containerfile -t spookbox-shell:local .
+# or override per session with `--image <ref>`.
 
 id = "shell"
 name = "Minimal Shell"
-description = "Isolated Debian bookworm-slim shell sandbox with default-deny egress."
-image = "docker.io/library/debian:bookworm-slim"
+description = "Isolated BYO shell sandbox with tar+zstd workspace sync and default-deny egress."
+image = "spookbox-shell:local"
 command = ["/bin/bash", "-l"]
 workdir = "/workspace"
 net_mode = "allowlist"

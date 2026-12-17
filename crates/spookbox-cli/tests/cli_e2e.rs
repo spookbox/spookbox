@@ -19,10 +19,12 @@ use spookbox_cli::terminal::{AttachOutcome, attach_stream};
 use spookbox_core::{
     AuditLogger, EnvAndEphemeralSecretStore, FakeBackend, MemoryAuditSink, Principal, SecretValue,
     SessionHub, SessionHubConfig, SingleTenantAuthProvider, TemplateCatalog, WorkspaceLimits,
-    unpack_sealed_archive,
+    pack_sealed_workspace, unpack_sealed_archive,
 };
 use spookbox_gateway::{GatewayBackendKind, GatewayConfig, GatewayServer};
-use spookbox_protocol::{CreateSessionRequest, NetMode, SecretViolationPolicy, WorkspaceSource};
+use spookbox_protocol::{
+    CreateSessionRequest, NetMode, SecretViolationPolicy, SessionStatus, WorkspaceSource,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::sync::{mpsc, oneshot};
 
@@ -148,6 +150,14 @@ fn starter_templates_directory_loads_and_validates() -> TestResult {
         }
     }
 
+    let Some(shell_tpl) = catalog.get("shell") else {
+        return Err("missing starter shell template".into());
+    };
+    assert_eq!(
+        shell_tpl.image, "spookbox-shell:local",
+        "shell template must point at the sync-capable BYO image (images/shell.Containerfile)"
+    );
+
     Ok(())
 }
 
@@ -203,7 +213,27 @@ async fn cli_up_diff_apply_conflict_fail_closed_and_patch_flow() -> TestResult {
     let Some(session) = sessions.first() else {
         return Err("expected one created session".into());
     };
+    assert_eq!(session.status, SessionStatus::Running);
     let sid = session.id.clone();
+
+    // Verify guest workspace extraction completed BEFORE `spawn_pty` launched the command.
+    let files_at_spawn = harness
+        .backend
+        .workspace_files_at_pty_spawn(&sid)
+        .await
+        .ok_or("expected spawn_pty to have run after workspace upload")?;
+    assert!(
+        files_at_spawn.iter().any(|p| p == "/workspace/src/main.rs"),
+        "expected /workspace/src/main.rs present at spawn_pty time, got: {files_at_spawn:?}"
+    );
+    assert!(
+        files_at_spawn.iter().any(|p| p == "/workspace/README.md"),
+        "expected /workspace/README.md present at spawn_pty time, got: {files_at_spawn:?}"
+    );
+    assert!(
+        !files_at_spawn.iter().any(|p| p.ends_with("/.env")),
+        "denied .env file must never exist at spawn_pty time"
+    );
 
     // Verify local baseline state excludes denied secret paths.
     let saved = state_store
@@ -687,5 +717,170 @@ async fn cli_serve_binary_starts_exposes_health_and_loopback_login_url() -> Test
 
     let _ = child.kill();
     let _ = child.wait();
+    Ok(())
+}
+
+#[tokio::test]
+async fn sealed_archive_session_defers_pty_until_matching_upload() -> TestResult {
+    let catalog = load_repo_templates()?;
+    let harness = TestHarness::start(catalog).await?;
+    let client = GatewayClient::new(&harness.base_url, Some(SecretValue::new(TEST_BEARER)))?;
+
+    let ws_a = tempfile::tempdir()?;
+    std::fs::write(ws_a.path().join("run.sh"), b"#!/bin/sh\necho ready\n")?;
+    let packed_a = pack_sealed_workspace(ws_a.path(), &WorkspaceLimits::default())?;
+
+    let ws_b = tempfile::tempdir()?;
+    std::fs::write(ws_b.path().join("run.sh"), b"#!/bin/sh\necho wrong\n")?;
+    let packed_b = pack_sealed_workspace(ws_b.path(), &WorkspaceLimits::default())?;
+
+    let created = client
+        .create_session(
+            &CreateSessionRequest {
+                template_id: Some("shell".to_owned()),
+                name: Some("deferred-start".to_owned()),
+                image: None,
+                command: Some(vec!["/bin/sh".to_owned(), "run.sh".to_owned()]),
+                net_mode: None,
+                allow_hosts: Vec::new(),
+                env: BTreeMap::new(),
+                workspace: WorkspaceSource::SealedArchive {
+                    baseline_digest: packed_a.manifest.baseline_digest.clone(),
+                },
+                cols: Some(80),
+                rows: Some(24),
+            },
+            BTreeMap::new(),
+        )
+        .await?;
+
+    assert_eq!(created.status, SessionStatus::Starting);
+    assert!(
+        harness
+            .backend
+            .workspace_files_at_pty_spawn(&created.id)
+            .await
+            .is_none(),
+        "PTY command must NOT start before sealed workspace archive is uploaded"
+    );
+
+    // Mismatched archive digest MUST be rejected without starting the PTY.
+    assert!(
+        client
+            .upload_workspace(&created.id, Bytes::from(packed_b.archive_zst))
+            .await
+            .is_err(),
+        "mismatched sealed archive digest must fail closed"
+    );
+    assert!(
+        harness
+            .backend
+            .workspace_files_at_pty_spawn(&created.id)
+            .await
+            .is_none(),
+        "PTY command must still not start after rejected upload"
+    );
+
+    // Uploading the matching archive extracts `/workspace/run.sh` and starts the PTY.
+    let _ = client
+        .upload_workspace(&created.id, Bytes::from(packed_a.archive_zst))
+        .await?;
+    let updated = client.get_session(&created.id).await?;
+    assert_eq!(updated.status, SessionStatus::Running);
+    let files_at_spawn = harness
+        .backend
+        .workspace_files_at_pty_spawn(&created.id)
+        .await
+        .ok_or("expected spawn_pty to run once matching archive was uploaded")?;
+    assert!(
+        files_at_spawn.iter().any(|p| p == "/workspace/run.sh"),
+        "expected /workspace/run.sh present before spawn_pty: {files_at_spawn:?}"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_attach_binary_exits_promptly_on_guest_exit_with_idle_open_stdin() -> TestResult {
+    let catalog = load_repo_templates()?;
+    let harness = TestHarness::start(catalog).await?;
+    let client = GatewayClient::new(&harness.base_url, Some(SecretValue::new(TEST_BEARER)))?;
+
+    let summary = client
+        .create_session(
+            &CreateSessionRequest {
+                template_id: Some("shell".to_owned()),
+                name: Some("idle-stdin-exit".to_owned()),
+                image: None,
+                command: None,
+                net_mode: None,
+                allow_hosts: Vec::new(),
+                env: BTreeMap::new(),
+                workspace: WorkspaceSource::Scratch,
+                cols: Some(80),
+                rows: Some(24),
+            },
+            BTreeMap::new(),
+        )
+        .await?;
+    let sid = summary.id.clone();
+
+    let bin = env!("CARGO_BIN_EXE_spookbox");
+    let mut child = ProcessCommand::new(bin)
+        .args(["--gateway", &harness.base_url, "attach", &sid])
+        .env("SPOOKBOX_AUTH_TOKEN", TEST_BEARER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    // Keep child stdin open and completely idle (never written to and never closed)
+    // to prove Tokio runtime shutdown does not hang waiting on a blocking stdin read.
+    let _idle_stdin = child
+        .stdin
+        .take()
+        .ok_or("failed to keep child stdin open")?;
+
+    let mut attached = false;
+    for _ in 0..80 {
+        if let Ok(s) = client.get_session(&sid).await
+            && s.active_writers == 1
+        {
+            attached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(attached, "spookbox attach child never attached to session");
+
+    harness
+        .backend
+        .push_pty_output(&sid, Bytes::from_static(b"bye\n"))
+        .await?;
+    harness.backend.trigger_exit(&sid, 7).await?;
+
+    let wait_task = tokio::task::spawn_blocking(move || child.wait_with_output());
+    let output = match tokio::time::timeout(Duration::from_secs(3), wait_task).await {
+        Ok(Ok(Ok(out))) => out,
+        other => {
+            return Err(format!(
+                "spookbox attach hung on exit while stdin stayed open and idle: {other:?}"
+            )
+            .into());
+        }
+    };
+
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "expected spookbox attach to propagate guest exit code 7"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("bye"),
+        "expected flushed PTY output before exit"
+    );
+
+    harness.shutdown().await;
     Ok(())
 }

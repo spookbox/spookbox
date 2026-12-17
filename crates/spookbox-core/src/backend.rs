@@ -735,6 +735,7 @@ struct FakeSandboxState {
     spec: CreateSandboxSpec,
     files: BTreeMap<String, Bytes>,
     file_modes: BTreeMap<String, u32>,
+    workspace_files_at_pty_spawn: Option<Vec<String>>,
     stopped: bool,
     pty_tx: Option<mpsc::Sender<SandboxPtyEvent>>,
     inputs: Vec<Vec<u8>>,
@@ -871,6 +872,15 @@ impl FakeBackend {
         guard.get(sandbox_id).map(|s| s.spec.clone())
     }
 
+    /// Returns the sorted guest file paths present at the moment `spawn_pty` was called,
+    /// or `None` if `spawn_pty` has not been invoked yet for `sandbox_id`.
+    pub async fn workspace_files_at_pty_spawn(&self, sandbox_id: &str) -> Option<Vec<String>> {
+        let guard = self.sandboxes.read().await;
+        guard
+            .get(sandbox_id)
+            .and_then(|s| s.workspace_files_at_pty_spawn.clone())
+    }
+
     /// Writes or updates a virtual file under the sandbox's `workdir` for offline diff/download tests.
     pub async fn write_workspace_file(
         &self,
@@ -974,6 +984,7 @@ impl SandboxBackend for FakeBackend {
                 spec,
                 files: BTreeMap::new(),
                 file_modes: BTreeMap::new(),
+                workspace_files_at_pty_spawn: None,
                 stopped: false,
                 pty_tx: None,
                 inputs: Vec::new(),
@@ -1052,6 +1063,7 @@ impl SandboxBackend for FakeBackend {
             let state = guard
                 .get_mut(sandbox_id)
                 .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+            state.workspace_files_at_pty_spawn = Some(state.files.keys().cloned().collect());
             state.pty_tx = Some(tx);
             state.resizes.push((cols, rows));
         }

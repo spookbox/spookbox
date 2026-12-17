@@ -4,7 +4,11 @@
 //! server-advertised `FlowAck` credit replenishment, streaming OSC 52 read blocking,
 //! 64 KiB `Input` chunking, and a configurable detach escape key (default `Ctrl-]`).
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use crossterm::terminal;
@@ -13,7 +17,7 @@ use spookbox_protocol::{
     ControlMessage, DEFAULT_ACK_THRESHOLD_BYTES, DEFAULT_FLOW_WINDOW_BYTES, Frame,
     MAX_FLOW_WINDOW_BYTES, Osc52Filter, ReceiverFlowControl,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -98,6 +102,172 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Cancellable stdin reader backed by a dedicated OS thread (outside Tokio's blocking pool)
+/// so guest exit or disconnect never hangs `#[tokio::main]` runtime shutdown while stdin is idle.
+///
+/// On Unix, uses safe `rustix::event::poll` with 50 ms slices without setting `O_NONBLOCK`
+/// on shared terminal FDs, allowing clean thread join on drop.
+struct CancellableStdin {
+    rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    offset: usize,
+    stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CancellableStdin {
+    fn spawn() -> Result<Self, CliError> {
+        let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+
+        let join_handle = std::thread::Builder::new()
+            .name("spookbox-stdin".to_owned())
+            .spawn(move || {
+                Self::reader_loop(tx, stop_thread);
+            })?;
+
+        #[cfg(not(unix))]
+        let _ = join_handle;
+
+        Ok(Self {
+            rx,
+            pending: Vec::new(),
+            offset: 0,
+            stop,
+            #[cfg(unix)]
+            join_handle: Some(join_handle),
+        })
+    }
+
+    #[cfg(unix)]
+    fn reader_loop(tx: mpsc::Sender<std::io::Result<Vec<u8>>>, stop: Arc<AtomicBool>) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 4096];
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
+
+        while !stop.load(Ordering::Acquire) {
+            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => continue,
+                Ok(_) => {
+                    let Some(fd) = fds.first() else {
+                        break;
+                    };
+                    let revents = fd.revents();
+                    if revents.contains(PollFlags::NVAL) {
+                        break;
+                    }
+                    if revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if let Some(chunk) = buf.get(..n)
+                                    && tx.blocking_send(Ok(chunk.to_vec())).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(err) => {
+                                let _ = tx.blocking_send(Err(err));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(std::io::Error::from(err)));
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn reader_loop(tx: mpsc::Sender<std::io::Result<Vec<u8>>>, stop: Arc<AtomicBool>) {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 4096];
+        while !stop.load(Ordering::Acquire) {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(chunk) = buf.get(..n)
+                        && tx.blocking_send(Ok(chunk.to_vec())).is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for CancellableStdin {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.offset < self.pending.len() {
+            let remaining = self.pending.get(self.offset..).unwrap_or(&[]);
+            let count = remaining.len().min(buf.remaining());
+            if let Some(slice) = remaining.get(..count) {
+                buf.put_slice(slice);
+            }
+            self.offset = self.offset.saturating_add(count);
+            if self.offset >= self.pending.len() {
+                self.pending.clear();
+                self.offset = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Err(err)),
+            Poll::Ready(Some(Ok(chunk))) => {
+                if chunk.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                let count = chunk.len().min(buf.remaining());
+                if let Some(slice) = chunk.get(..count) {
+                    buf.put_slice(slice);
+                }
+                if count < chunk.len() {
+                    self.pending = chunk;
+                    self.offset = count;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl Drop for CancellableStdin {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.rx.close();
+        #[cfg(unix)]
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Attaches the current process's stdin/stdout TTY (with RAII raw mode and `SIGWINCH`
 /// forwarding) to `ws`.
 pub async fn attach_tty(
@@ -126,9 +296,10 @@ pub async fn attach_tty(
         })
     };
 
+    let stdin = CancellableStdin::spawn()?;
     let outcome = attach_stream(
         ws,
-        tokio::io::stdin(),
+        stdin,
         tokio::io::stdout(),
         initial_dims,
         Some(resize_rx),

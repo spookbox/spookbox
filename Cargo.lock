@@ -5120,6 +5120,7 @@ dependencies = [
  "http",
  "rand 0.10.4",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

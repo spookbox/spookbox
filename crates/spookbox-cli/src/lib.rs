@@ -260,11 +260,31 @@ async fn run_up(
     let forwarded_secrets = resolve_forwarded_secrets(&args.secrets, args.secret_stdin.as_deref())?;
     let env = parse_env_overrides(&args.env_vars)?;
 
+    // Pack the sealed workspace archive BEFORE creating the remote session so local
+    // validation fails fast and the gateway defers starting the guest PTY command
+    // until workspace extraction completes (`WorkspaceSource::SealedArchive`).
+    let prepared_workspace = if let Some(dir) = args.dir {
+        let canonical_root = std::fs::canonicalize(&dir).map_err(|err| {
+            CliError::Usage(format!(
+                "workspace directory '{}' is not accessible: {err}",
+                dir.display()
+            ))
+        })?;
+        let packed = pack_sealed_workspace(&canonical_root, &WorkspaceLimits::default())?;
+        Some((canonical_root, packed))
+    } else {
+        None
+    };
+
     let workspace = if let Some(git_url) = args.git {
         WorkspaceSource::GitClone {
             url: git_url,
             git_ref: args.git_ref,
             credential_secret: args.git_secret,
+        }
+    } else if let Some((_, ref packed)) = prepared_workspace {
+        WorkspaceSource::SealedArchive {
+            baseline_digest: packed.manifest.baseline_digest.clone(),
         }
     } else {
         WorkspaceSource::Scratch
@@ -289,22 +309,7 @@ async fn run_up(
     };
     req.validate()?;
 
-    // Pack the sealed workspace archive BEFORE creating the remote session so local
-    // validation or path errors fail fast without leaking an orphan sandbox.
-    let prepared_workspace = if let Some(dir) = args.dir {
-        let canonical_root = std::fs::canonicalize(&dir).map_err(|err| {
-            CliError::Usage(format!(
-                "workspace directory '{}' is not accessible: {err}",
-                dir.display()
-            ))
-        })?;
-        let packed = pack_sealed_workspace(&canonical_root, &WorkspaceLimits::default())?;
-        Some((canonical_root, packed))
-    } else {
-        None
-    };
-
-    let summary = client.create_session(&req, forwarded_secrets).await?;
+    let mut summary = client.create_session(&req, forwarded_secrets).await?;
 
     if let Some((host_root, packed)) = prepared_workspace {
         if !packed.skipped_secret_paths.is_empty() && !json_out {
@@ -314,14 +319,21 @@ async fn run_up(
                 packed.skipped_secret_paths.join(", ")
             );
         }
-        client
+        if let Err(err) = client
             .upload_workspace(&summary.id, Bytes::from(packed.archive_zst))
-            .await?;
+            .await
+        {
+            let _ = client.remove_session(&summary.id).await;
+            return Err(err);
+        }
         state_store.save(&LocalSessionState {
             session_id: summary.id.clone(),
             host_root,
             baseline_manifest: packed.manifest,
         })?;
+        if let Ok(updated) = client.get_session(&summary.id).await {
+            summary = updated;
+        }
     }
 
     if args.web {

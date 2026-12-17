@@ -27,6 +27,12 @@ cargo build --release -p spookbox-cli --no-default-features --features cloud,ser
 
 ## 1. Local macOS (`darwin-arm64`, Hypervisor.framework)
 
+Build the sync-capable BYO shell guest image (includes `tar`, `zstd`, and `git`):
+
+```sh
+docker build -f images/shell.Containerfile -t spookbox-shell:local .
+```
+
 Verify `microsandbox` local runtime boot, browser CSP workspace, simultaneous CLI + browser multi-client attach, and conflict-safe sealed workspace sync:
 
 ```sh

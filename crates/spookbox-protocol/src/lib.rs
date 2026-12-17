@@ -11,10 +11,10 @@ pub mod frames;
 pub mod osc52;
 
 pub use dto::{
-    CreateSessionRequest, ErrorResponse, HealthResponse, NetMode, SecretMappingSpec,
-    SecretViolationPolicy, SessionStatus, SessionSummary, TemplateSpec, WorkspaceApplyMode,
-    WorkspaceApplyResult, WorkspaceDiffEntry, WorkspaceDiffResponse, WorkspaceFileChangeKind,
-    WorkspaceSource, validate_host_pattern,
+    AuthExchangeRequest, AuthExchangeResponse, CreateSessionRequest, ErrorResponse, HealthResponse,
+    NetMode, SecretMappingSpec, SecretViolationPolicy, SessionStatus, SessionSummary, TemplateSpec,
+    WorkspaceApplyMode, WorkspaceApplyResult, WorkspaceDiffEntry, WorkspaceDiffResponse,
+    WorkspaceFileChangeKind, WorkspaceSource, WorkspaceUploadResponse, validate_host_pattern,
 };
 pub use error::ProtocolError;
 pub use flow::{

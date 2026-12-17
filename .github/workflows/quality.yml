@@ -40,15 +40,6 @@ jobs:
       - name: Run CI helper script unit tests
         run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
 
-      - name: Rust format, clippy, tests, and cargo-deny
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy -p spookbox-core --no-default-features --features cloud --locked -- -D warnings
-          cargo clippy -p spookbox-protocol-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-          cargo test --workspace --locked
-          cargo deny check
-
       - name: Install web dependencies (locked)
         run: bun install --frozen-lockfile
 
@@ -60,3 +51,12 @@ jobs:
           bun run typecheck
           bun run test
           bun run build
+
+      - name: Rust format, clippy, tests, and cargo-deny
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p spookbox-core --no-default-features --features cloud --locked -- -D warnings
+          cargo clippy -p spookbox-protocol-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo deny check

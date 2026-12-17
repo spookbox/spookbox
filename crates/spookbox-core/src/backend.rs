@@ -16,10 +16,14 @@ use spookbox_protocol::{
     PtySignal, SecretMappingSpec, SecretViolationPolicy, WorkspaceSource, validate_host_pattern,
 };
 use tokio::sync::{Mutex, RwLock, mpsc};
+use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::network::{EgressConfig, configure_sandbox_network};
 use crate::secrets::{ResolvedSecret, SecretValue};
+use crate::workspace::{
+    UnpackedFile, WorkspaceLimits, pack_in_memory_archive, unpack_sealed_archive,
+};
 
 /// Environment variable name holding the opaque placeholder for proxy-injected Git auth.
 pub const GIT_CREDENTIAL_ENV_VAR: &str = "SPOOKBOX_GIT_TOKEN";
@@ -137,6 +141,23 @@ pub trait SandboxBackend: Send + Sync {
         cols: u16,
         rows: u16,
     ) -> Result<SpawnedPty, CoreError>;
+
+    /// Extracts a validated `tar.zst` archive into `workdir` inside the guest.
+    async fn upload_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        archive_zst: Bytes,
+    ) -> Result<(), CoreError>;
+
+    /// Archives the current contents of `workdir` inside the guest as a `tar.zst` payload,
+    /// enforcing a strict `max_bytes` transfer ceiling before materializing the archive on the host.
+    async fn download_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        max_bytes: u64,
+    ) -> Result<Bytes, CoreError>;
 
     /// Gracefully stops a running sandbox without necessarily deleting persisted state.
     async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError>;
@@ -330,6 +351,76 @@ impl MicrosandboxBackend {
         guard.insert(sandbox_id.to_owned(), arc.clone());
         Ok(arc)
     }
+
+    async fn read_file_bounded(
+        &self,
+        sandbox_id: &str,
+        guest_path: &str,
+        max_bytes: u64,
+    ) -> Result<Bytes, CoreError> {
+        let sb = self.resolve_sandbox(sandbox_id).await?;
+        let fs = sb.fs();
+        let meta = fs
+            .stat(guest_path)
+            .await
+            .map_err(|err| CoreError::Backend(format!("guest stat failed: {err}")))?;
+        if meta.size > max_bytes {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "guest workspace archive exceeds transfer limit ({} > {max_bytes} bytes)",
+                meta.size
+            )));
+        }
+        let initial_cap = usize::try_from(meta.size.min(1024 * 1024)).unwrap_or(0);
+        let mut buf = Vec::with_capacity(initial_cap);
+        let mut stream = fs
+            .read_stream(guest_path)
+            .await
+            .map_err(|err| CoreError::Backend(format!("guest read stream failed: {err}")))?;
+        while let Some(chunk) = stream
+            .recv()
+            .await
+            .map_err(|err| CoreError::Backend(format!("guest read stream chunk failed: {err}")))?
+        {
+            accumulate_bounded_chunk(&mut buf, &chunk, max_bytes)?;
+        }
+        Ok(Bytes::from(buf))
+    }
+}
+
+/// POSIX shell script executed inside the guest to replace `workdir` (`$1`)
+/// contents with a validated `tar.zst` archive (`$2`).
+///
+/// Validates the archive with `tar --zstd -tf` BEFORE clearing `$1`, preserves
+/// the `$1` directory inode itself (so active PTY shells keep a valid CWD),
+/// removes stale files/dotfiles (including read-only subdirectories), and
+/// always deletes `$2` via `trap`.
+const GUEST_UPLOAD_WORKSPACE_SCRIPT: &str = concat!(
+    "set -eu; ",
+    "trap 'rm -f \"$2\"' EXIT; ",
+    "if [ -z \"$1\" ] || [ -z \"$(printf '%s' \"$1\" | tr -d '/')\" ]; then ",
+    "echo 'refusing to replace root or empty workdir' >&2; exit 2; fi; ",
+    "mkdir -p \"$1\"; ",
+    "tar --zstd -tf \"$2\" >/dev/null; ",
+    "find \"$1\" -mindepth 1 -maxdepth 1 -exec chmod -R u+w -- {} + 2>/dev/null || true; ",
+    "find \"$1\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; ",
+    "tar --zstd -xf \"$2\" -C \"$1\""
+);
+
+fn accumulate_bounded_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: u64,
+) -> Result<(), CoreError> {
+    let current = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    let added = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+    let next = current.saturating_add(added);
+    if next > max_bytes {
+        return Err(CoreError::WorkspaceSecurity(format!(
+            "guest workspace archive exceeds transfer limit of {max_bytes} bytes"
+        )));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
 }
 
 struct MicrosandboxPtyControl {
@@ -517,6 +608,81 @@ impl SandboxBackend for MicrosandboxBackend {
         })
     }
 
+    async fn upload_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        archive_zst: Bytes,
+    ) -> Result<(), CoreError> {
+        let trimmed = workdir.trim();
+        if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'/') {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "refusing to replace root or empty guest workdir: {workdir:?}"
+            )));
+        }
+        let tmp_path = format!("/tmp/.spookbox-ws-in-{}.tar.zst", Uuid::new_v4().simple());
+        self.write_file(sandbox_id, &tmp_path, archive_zst).await?;
+        let args = vec![
+            "-c".to_owned(),
+            GUEST_UPLOAD_WORKSPACE_SCRIPT.to_owned(),
+            "_".to_owned(),
+            trimmed.to_owned(),
+            tmp_path,
+        ];
+        let res = self
+            .exec_command(sandbox_id, "sh", &args, "/", &BTreeMap::new())
+            .await?;
+        if res.exit_code != 0 {
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            return Err(CoreError::Backend(format!(
+                "guest workspace extract failed (exit {}): {}",
+                res.exit_code,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn download_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        max_bytes: u64,
+    ) -> Result<Bytes, CoreError> {
+        let tmp_path = format!("/tmp/.spookbox-ws-out-{}.tar.zst", Uuid::new_v4().simple());
+        let args = vec![
+            "-c".to_owned(),
+            "set -eu; mkdir -p \"$1\"; tar --zstd --exclude=.git --exclude=.git/* -cf \"$2\" -C \"$1\" ."
+                .to_owned(),
+            "_".to_owned(),
+            workdir.to_owned(),
+            tmp_path.clone(),
+        ];
+        let res = self
+            .exec_command(sandbox_id, "sh", &args, "/", &BTreeMap::new())
+            .await?;
+        if res.exit_code != 0 {
+            let cleanup_args = vec!["-f".to_owned(), tmp_path];
+            let _ = self
+                .exec_command(sandbox_id, "rm", &cleanup_args, "/", &BTreeMap::new())
+                .await;
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            return Err(CoreError::Backend(format!(
+                "guest workspace archive failed (exit {}): {}",
+                res.exit_code,
+                stderr.trim()
+            )));
+        }
+        let data = self
+            .read_file_bounded(sandbox_id, &tmp_path, max_bytes)
+            .await;
+        let cleanup_args = vec!["-f".to_owned(), tmp_path];
+        let _ = self
+            .exec_command(sandbox_id, "rm", &cleanup_args, "/", &BTreeMap::new())
+            .await;
+        data
+    }
+
     async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {
         let sb = self.resolve_sandbox(sandbox_id).await?;
         sb.stop()
@@ -566,6 +732,7 @@ pub struct RecordedCommand {
 struct FakeSandboxState {
     spec: CreateSandboxSpec,
     files: BTreeMap<String, Bytes>,
+    file_modes: BTreeMap<String, u32>,
     stopped: bool,
     pty_tx: Option<mpsc::Sender<SandboxPtyEvent>>,
     inputs: Vec<Vec<u8>>,
@@ -701,6 +868,42 @@ impl FakeBackend {
         let guard = self.sandboxes.read().await;
         guard.get(sandbox_id).map(|s| s.spec.clone())
     }
+
+    /// Writes or updates a virtual file under the sandbox's `workdir` for offline diff/download tests.
+    pub async fn write_workspace_file(
+        &self,
+        sandbox_id: &str,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        mode: u32,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.sandboxes.write().await;
+        let state = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+        let base = state.spec.workdir.trim_end_matches('/');
+        let full = format!("{base}/{}", rel_path.trim_start_matches('/'));
+        state.files.insert(full.clone(), Bytes::from(bytes));
+        state.file_modes.insert(full, mode);
+        Ok(())
+    }
+
+    /// Deletes a virtual file under the sandbox's `workdir` for offline diff/download tests.
+    pub async fn remove_workspace_file(
+        &self,
+        sandbox_id: &str,
+        rel_path: &str,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.sandboxes.write().await;
+        let state = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+        let base = state.spec.workdir.trim_end_matches('/');
+        let full = format!("{base}/{}", rel_path.trim_start_matches('/'));
+        state.files.remove(&full);
+        state.file_modes.remove(&full);
+        Ok(())
+    }
 }
 
 struct FakePtyControl {
@@ -768,6 +971,7 @@ impl SandboxBackend for FakeBackend {
             FakeSandboxState {
                 spec,
                 files: BTreeMap::new(),
+                file_modes: BTreeMap::new(),
                 stopped: false,
                 pty_tx: None,
                 inputs: Vec::new(),
@@ -860,6 +1064,62 @@ impl SandboxBackend for FakeBackend {
         })
     }
 
+    async fn upload_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        archive_zst: Bytes,
+    ) -> Result<(), CoreError> {
+        let unpacked = unpack_sealed_archive(&archive_zst, &WorkspaceLimits::default())?;
+        let prefix = format!("{}/", workdir.trim_end_matches('/'));
+        let mut guard = self.sandboxes.write().await;
+        let state = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+        state.files.retain(|k, _| !k.starts_with(&prefix));
+        state.file_modes.retain(|k, _| !k.starts_with(&prefix));
+        for (rel, file) in unpacked {
+            let full = format!("{prefix}{rel}");
+            state.files.insert(full.clone(), Bytes::from(file.bytes));
+            state.file_modes.insert(full, file.mode);
+        }
+        Ok(())
+    }
+
+    async fn download_workspace_archive(
+        &self,
+        sandbox_id: &str,
+        workdir: &str,
+        max_bytes: u64,
+    ) -> Result<Bytes, CoreError> {
+        let prefix = format!("{}/", workdir.trim_end_matches('/'));
+        let files = {
+            let guard = self.sandboxes.read().await;
+            let state = guard
+                .get(sandbox_id)
+                .ok_or_else(|| CoreError::SessionNotFound(sandbox_id.to_owned()))?;
+            let mut map = BTreeMap::new();
+            for (full, data) in &state.files {
+                if let Some(rel) = full.strip_prefix(&prefix) {
+                    let mode = state.file_modes.get(full).copied().unwrap_or(0o644);
+                    map.insert(
+                        rel.to_owned(),
+                        UnpackedFile::from_bytes(data.to_vec(), mode),
+                    );
+                }
+            }
+            map
+        };
+        let archive = pack_in_memory_archive(&files, &WorkspaceLimits::default())?;
+        let archive_len = u64::try_from(archive.len()).unwrap_or(u64::MAX);
+        if archive_len > max_bytes {
+            return Err(CoreError::WorkspaceSecurity(format!(
+                "guest workspace archive exceeds transfer limit ({archive_len} > {max_bytes} bytes)"
+            )));
+        }
+        Ok(Bytes::from(archive))
+    }
+
     async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), CoreError> {
         let mut guard = self.sandboxes.write().await;
         let state = guard
@@ -889,6 +1149,214 @@ impl SandboxBackend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_upload_workspace_script_replaces_stale_files_and_protects_on_corrupt_archive() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+
+        fn write_plain_tar(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+            let file = match std::fs::File::create(path) {
+                Ok(f) => f,
+                Err(err) => panic!("create tar failed: {err}"),
+            };
+            let mut builder = tar::Builder::new(file);
+            for (rel, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(u64::try_from(bytes.len()).unwrap_or(0));
+                header.set_mode(0o644);
+                header.set_cksum();
+                assert!(builder.append_data(&mut header, rel, *bytes).is_ok());
+            }
+            assert!(builder.finish().is_ok());
+        }
+
+        // Verify production script uses --zstd for guest tar.zst transfers, then run the
+        // exact POSIX replacement logic against plain tar archives so the test stays
+        // self-contained even when the `zstd` CLI binary is absent on CI runners.
+        assert!(GUEST_UPLOAD_WORKSPACE_SCRIPT.contains("tar --zstd -tf \"$2\""));
+        assert!(GUEST_UPLOAD_WORKSPACE_SCRIPT.contains("tar --zstd -xf \"$2\" -C \"$1\""));
+        let plain_tar_script = GUEST_UPLOAD_WORKSPACE_SCRIPT.replace("--zstd ", "");
+
+        let dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let workdir = dir.path().join("workspace");
+        assert!(std::fs::create_dir_all(&workdir).is_ok());
+        let initial_ino = match std::fs::metadata(&workdir) {
+            Ok(m) => m.ino(),
+            Err(err) => panic!("stat workdir failed: {err}"),
+        };
+
+        // 1. Upload initial snapshot with regular file, dotfile, nested file, and leading-dash filename.
+        let tar1 = dir.path().join("snap1.tar");
+        write_plain_tar(
+            &tar1,
+            &[
+                ("README.md", b"v1\n"),
+                (".env.example", b"FOO=bar\n"),
+                ("sub/stale.txt", b"old\n"),
+                ("-dash file.txt", b"odd\n"),
+            ],
+        );
+        let status1 = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                workdir.to_string_lossy().as_ref(),
+                tar1.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh snap1 failed: {err}"),
+        };
+        assert!(status1.success());
+        assert!(!tar1.exists(), "trap must remove temporary archive");
+        assert!(workdir.join("sub/stale.txt").exists());
+        assert!(workdir.join(".env.example").exists());
+        assert!(workdir.join("-dash file.txt").exists());
+
+        // 2. Upload second snapshot omitting stale files -> all stale files/dotfiles removed, workdir inode preserved.
+        let tar2 = dir.path().join("snap2.tar");
+        write_plain_tar(&tar2, &[("README.md", b"v2\n"), ("fresh.txt", b"new\n")]);
+        let status2 = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                workdir.to_string_lossy().as_ref(),
+                tar2.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh snap2 failed: {err}"),
+        };
+        assert!(status2.success());
+        assert!(!tar2.exists());
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("README.md"))
+                .ok()
+                .as_deref(),
+            Some("v2\n")
+        );
+        assert!(workdir.join("fresh.txt").exists());
+        assert!(!workdir.join("sub").exists());
+        assert!(!workdir.join(".env.example").exists());
+        assert!(!workdir.join("-dash file.txt").exists());
+        let after_ino = match std::fs::metadata(&workdir) {
+            Ok(m) => m.ino(),
+            Err(err) => panic!("stat workdir after failed: {err}"),
+        };
+        assert_eq!(
+            initial_ino, after_ino,
+            "workdir directory inode must be preserved for running PTY shells"
+        );
+
+        // 3. Corrupt archive fails during tar -tf BEFORE wiping existing workdir contents.
+        let corrupt = dir.path().join("corrupt.tar");
+        assert!(std::fs::write(&corrupt, b"not-a-valid-tar-archive").is_ok());
+        let status3 = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                workdir.to_string_lossy().as_ref(),
+                corrupt.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh corrupt failed: {err}"),
+        };
+        assert!(!status3.success());
+        assert!(!corrupt.exists());
+        assert!(
+            workdir.join("fresh.txt").exists(),
+            "existing files must remain intact if incoming archive is corrupt"
+        );
+
+        // 4. Root or empty workdir is rejected cleanly with exit code 2.
+        let dummy = dir.path().join("dummy.tar");
+        write_plain_tar(&dummy, &[]);
+        let status_root = match Command::new("sh")
+            .args([
+                "-c",
+                &plain_tar_script,
+                "_",
+                "/",
+                dummy.to_string_lossy().as_ref(),
+            ])
+            .status()
+        {
+            Ok(s) => s,
+            Err(err) => panic!("sh root guard failed: {err}"),
+        };
+        assert_eq!(status_root.code(), Some(2));
+        assert!(!dummy.exists());
+    }
+
+    #[test]
+    fn bounded_stream_chunk_accumulator_enforces_transfer_cap() {
+        let mut buf = Vec::new();
+        assert!(accumulate_bounded_chunk(&mut buf, &[1u8; 64], 100).is_ok());
+        assert_eq!(buf.len(), 64);
+        assert!(accumulate_bounded_chunk(&mut buf, &[2u8; 36], 100).is_ok());
+        assert_eq!(buf.len(), 100);
+        let err = accumulate_bounded_chunk(&mut buf, &[3u8; 1], 100);
+        assert!(matches!(err, Err(CoreError::WorkspaceSecurity(_))));
+        assert_eq!(buf.len(), 100);
+    }
+
+    #[tokio::test]
+    async fn fake_backend_download_workspace_enforces_max_bytes_transfer_cap() {
+        let backend = FakeBackend::new();
+        let spec = CreateSandboxSpec {
+            sandbox_name: "sbx-cap".to_owned(),
+            image: "debian:bookworm-slim".to_owned(),
+            workdir: "/workspace".to_owned(),
+            egress: EgressConfig::default(),
+            env: BTreeMap::new(),
+            secrets: Vec::new(),
+            cpus: None,
+            memory_mib: None,
+        };
+        let id = match backend.create_sandbox(spec).await {
+            Ok(id) => id,
+            Err(err) => panic!("create failed: {err}"),
+        };
+
+        // Generate 8 KiB of incompressible pseudo-random bytes via xorshift64.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut blob = Vec::with_capacity(8 * 1024);
+        for _ in 0..(8 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            blob.push((state & 0xff) as u8);
+        }
+        assert!(
+            backend
+                .write_workspace_file(&id, "blob.bin", blob, 0o644)
+                .await
+                .is_ok()
+        );
+
+        let rejected = backend
+            .download_workspace_archive(&id, "/workspace", 1024)
+            .await;
+        assert!(matches!(rejected, Err(CoreError::WorkspaceSecurity(_))));
+
+        let allowed = backend
+            .download_workspace_archive(&id, "/workspace", 64 * 1024)
+            .await;
+        assert!(allowed.is_ok());
+    }
 
     #[tokio::test]
     async fn git_clone_initializer_uses_proxy_placeholder_and_never_embeds_raw_pat() {

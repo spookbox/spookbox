@@ -63,6 +63,23 @@ impl Default for WorkspaceLimits {
     }
 }
 
+impl WorkspaceLimits {
+    /// Maximum compressed `tar.zst` byte size permitted when reading a workspace
+    /// archive from a guest into host memory before unpacking.
+    ///
+    /// Permits up to `max_total_bytes` plus bounded tar/zstd header overhead so
+    /// incompressible workspaces within `max_total_bytes` succeed while strictly
+    /// capping host RAM allocation against oversized guest files.
+    #[must_use]
+    pub fn max_archive_transfer_bytes(&self) -> u64 {
+        let header_overhead = u64::try_from(self.max_files)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1024)
+            .saturating_add(64 * 1024);
+        self.max_total_bytes.saturating_add(header_overhead)
+    }
+}
+
 /// Hardcoded default-deny secret globs applied to all sealed workspace transfers.
 const DEFAULT_DENY_GLOBS: &[&str] = &[
     ".env",

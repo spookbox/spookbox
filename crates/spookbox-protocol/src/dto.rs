@@ -480,6 +480,35 @@ pub struct WorkspaceApplyResult {
     pub exported_patch: Option<String>,
 }
 
+/// Request payload for `POST /api/v1/auth/exchange` (redeeming a single-use `#token=`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthExchangeRequest {
+    /// Single-use 256-bit hex exchange token stripped from the browser URL fragment.
+    pub token: String,
+}
+
+/// Response payload for `POST /api/v1/auth/exchange` and `GET /api/v1/auth/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthExchangeResponse {
+    /// Authenticated principal identifier.
+    pub principal_id: String,
+    /// Human-readable display label.
+    pub display_name: String,
+    /// 128-bit hex CSRF token required in `X-Spookbox-CSRF` on state-changing cookie requests.
+    pub csrf_token: String,
+}
+
+/// Response payload for `PUT /api/v1/sessions/:id/workspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUploadResponse {
+    /// Session identifier.
+    pub session_id: String,
+    /// Canonical SHA-256 hex digest of the recorded baseline manifest.
+    pub baseline_digest: String,
+    /// Number of validated files uploaded into the sandbox workspace.
+    pub file_count: usize,
+}
+
 /// Structured REST API error envelope (never embeds raw secrets or stack traces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {

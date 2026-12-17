@@ -29,16 +29,21 @@ spookbox-gateway = { path = "crates/spookbox-gateway" }
 # Exact pin matching wasm-bindgen-cli 0.2.130 in CI and local builds.
 wasm-bindgen = "=0.2.130"
 async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bytes = "1"
 cap-std = "4"
+futures-util = "0.3"
 globset = "0.4"
 hex = "0.4"
+http = "1"
+http-body-util = "0.1"
 ignore = "0.4"
 jiff = { version = "1", features = ["serde"] }
 libc = "0.2"
 # Disable default `download-binaries` so Cargo never fetches host binaries during build.rs.
 microsandbox = { version = "0.8.4", default-features = false, features = ["net"] }
 rand = "0.10"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "3"
@@ -48,8 +53,11 @@ subtle = "2"
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.30"
 toml = "1"
+tower = { version = "0.5", features = ["util"] }
+url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
 zstd = "0.14"

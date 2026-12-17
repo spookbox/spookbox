@@ -9,8 +9,28 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+axum.workspace = true
+bytes.workspace = true
+cap-std.workspace = true
+futures-util.workspace = true
+http.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 spookbox-core.workspace = true
 spookbox-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true
+tower.workspace = true
 
 [lints]
 workspace = true

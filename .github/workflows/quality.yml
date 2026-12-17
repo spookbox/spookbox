@@ -57,6 +57,36 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p spookbox-core --no-default-features --features cloud --locked -- -D warnings
+          cargo clippy -p spookbox-cli --no-default-features --features cloud,server --all-targets --locked -- -D warnings
+          cargo clippy -p spookbox-cli --no-default-features --all-targets --locked -- -D warnings
           cargo clippy -p spookbox-protocol-wasm --target wasm32-unknown-unknown --locked -- -D warnings
           cargo test --workspace --locked
           cargo deny check
+
+  docker-verify:
+    name: Hardened Docker smoke test and OSV container scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned osv-scanner (SHA-256 verified)
+        run: |
+          python3 .github/scripts/install_ci_tools.py --dest "$HOME/.local/bin" osv-scanner
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build hardened Docker image (lean cloud,server build)
+        run: docker build -f deploy/docker/Dockerfile -t spookbox:ci-smoke .
+
+      - name: Run hardened non-root Docker smoke test
+        run: bash scripts/smoke_docker.sh spookbox:ci-smoke
+
+      - name: Scan built container image with OSV-Scanner
+        run: |
+          docker save spookbox:ci-smoke -o /tmp/spookbox-ci-smoke.tar
+          trap 'rm -f /tmp/spookbox-ci-smoke.tar' EXIT
+          osv-scanner scan image --config deploy/docker/osv-scanner-image.toml --archive /tmp/spookbox-ci-smoke.tar

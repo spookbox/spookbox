@@ -1,27 +1,22 @@
 //! Single-binary CLI and gateway entrypoint for Spookbox.
 
-use spookbox_gateway::gateway_protocol_version;
+use std::process::ExitCode;
 
-fn banner() -> String {
-    format!(
-        "spookbox {} (protocol v{})",
-        env!("CARGO_PKG_VERSION"),
-        gateway_protocol_version()
-    )
-}
+use clap::Parser;
+use spookbox_cli::cli::Cli;
 
-fn main() {
-    println!("{}", banner());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn banner_contains_package_version_and_protocol() {
-        let text = banner();
-        assert!(text.starts_with("spookbox "));
-        assert!(text.contains("protocol v1"));
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match spookbox_cli::execute(cli).await {
+        Ok(code) => {
+            let clamped = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
+            ExitCode::from(clamped)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            let clamped = u8::try_from(err.exit_code().clamp(1, 255)).unwrap_or(1);
+            ExitCode::from(clamped)
+        }
     }
 }

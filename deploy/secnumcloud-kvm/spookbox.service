@@ -1,0 +1,64 @@
+[Unit]
+Description=Spookbox Isolated MicroVM Workspace Gateway
+Documentation=https://github.com/spookbox/spookbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spookbox
+Group=spookbox
+SupplementaryGroups=kvm
+
+# Load secrets and 12-factor environment configuration (mode 0600, owned by root:spookbox).
+EnvironmentFile=/etc/spookbox/spookbox.env
+
+ExecStart=/usr/local/bin/spookbox serve
+
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+# Dedicated state, runtime, and audit log directories owned by spookbox:spookbox.
+StateDirectory=spookbox
+StateDirectoryMode=0700
+RuntimeDirectory=spookbox
+RuntimeDirectoryMode=0700
+LogsDirectory=spookbox
+LogsDirectoryMode=0750
+ReadWritePaths=/var/lib/spookbox /var/log/spookbox
+ReadOnlyPaths=/etc/spookbox/templates
+
+# ANSSI Linux systemd service hardening.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Restrict device access strictly to standard null/random nodes and /dev/kvm.
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+
+# Hard resource caps (tune to host RAM/vCPU capacity).
+LimitNOFILE=65536
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target

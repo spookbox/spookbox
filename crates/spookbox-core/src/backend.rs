@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::network::{EgressConfig, configure_sandbox_network};
-use crate::secrets::{ResolvedSecret, SecretValue};
+use crate::secrets::ResolvedSecret;
+#[cfg(feature = "cloud")]
+use crate::secrets::SecretValue;
 use crate::workspace::{
     UnpackedFile, WorkspaceLimits, pack_in_memory_archive, unpack_sealed_archive,
 };

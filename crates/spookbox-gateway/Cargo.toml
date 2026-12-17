@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["local", "cloud"]
+local = ["spookbox-core/local"]
+cloud = ["spookbox-core/cloud"]
+
 [dependencies]
 axum.workspace = true
 bytes.workspace = true
@@ -22,6 +27,7 @@ spookbox-protocol.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -669,6 +669,19 @@ impl SessionHub {
         owner_id: &str,
         req: CreateSessionRequest,
     ) -> Result<SessionSummary, CoreError> {
+        self.create_session_with_ephemeral_secrets(owner_id, req, BTreeMap::new())
+            .await
+    }
+
+    /// Creates a detached sandbox session owned by `owner_id`, overlaying request-scoped
+    /// zeroized `ephemeral_secrets` (such as CLI `--secret NAME`) strictly for sandbox
+    /// creation and dropping/scrubbing them immediately afterward.
+    pub async fn create_session_with_ephemeral_secrets(
+        &self,
+        owner_id: &str,
+        req: CreateSessionRequest,
+        ephemeral_secrets: BTreeMap<String, crate::secrets::SecretValue>,
+    ) -> Result<SessionSummary, CoreError> {
         let mut launch = {
             let catalog = self.templates.read().await;
             catalog.resolve_launch_spec(&req)?
@@ -703,8 +716,14 @@ impl SessionHub {
             }
         }
 
-        let resolved_secrets =
-            resolve_secret_mappings(self.secrets.as_ref(), owner_id, &launch.secrets).await?;
+        let resolved_secrets = {
+            let overlay = crate::secrets::OverlaySecretStore::new(
+                owner_id,
+                ephemeral_secrets,
+                self.secrets.as_ref(),
+            );
+            resolve_secret_mappings(&overlay, owner_id, &launch.secrets).await?
+        };
 
         let session_id = format!("sbx-{}", Uuid::now_v7().simple());
         let name = req.name.clone().unwrap_or_else(|| session_id.clone());

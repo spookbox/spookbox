@@ -28,11 +28,7 @@ RUN --mount=type=secret,id=extra_ca \
         CA_FILE="/tmp/build-ca.crt"; \
     fi; \
     export SSL_CERT_FILE="${CA_FILE}" CARGO_HTTP_CAINFO="${CA_FILE}"; \
-    if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
-        python3 .github/scripts/install_ci_tools.py --dest /usr/local/bin wasm-bindgen; \
-    else \
-        cargo install --locked wasm-bindgen-cli --version 0.2.130 --root /usr/local; \
-    fi; \
+    python3 .github/scripts/install_ci_tools.py --dest /usr/local/bin wasm-bindgen; \
     rm -f /tmp/build-ca.crt
 
 COPY Cargo.toml Cargo.lock ./

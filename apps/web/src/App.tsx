@@ -27,7 +27,6 @@ import {
   type WorkspaceDiffResponse,
 } from "./api/client.ts";
 import { loadProtocolWasm, type ProtocolWasm } from "./index.ts";
-import { mountResttySurface } from "./terminal/restty-surface.ts";
 import type { TerminalDimensions, TerminalSurface } from "./terminal/types.ts";
 import {
   type ControlMessage,
@@ -202,7 +201,7 @@ export function App() {
     void refreshWorkspaceLists();
   }, [auth, refreshWorkspaceLists]);
 
-  // 3. Mount restty surface & binary WS PTY bridge whenever active session or readOnly changes.
+  // 3. Dynamically load restty surface & mount binary WS PTY bridge whenever active session or readOnly changes.
   useEffect(() => {
     const container = terminalContainerRef.current;
     if (!auth || !protocol || !activeSessionId || !container) {
@@ -219,124 +218,149 @@ export function App() {
       reconnectAttempt: 0,
     });
 
+    let cancelled = false;
     let activeSurface: TerminalSurface | null = null;
     let unsubInput: (() => void) | null = null;
     let unsubResize: (() => void) | null = null;
     let client: PtyWsClient | null = null;
     let lastKnownDims: TerminalDimensions = { cols: 80, rows: 24 };
-
-    const mountFreshSurface = () => {
-      unsubInput?.();
-      unsubResize?.();
-      unsubInput = null;
-      unsubResize = null;
-      activeSurface?.dispose();
-      activeSurface = null;
-      container.replaceChildren();
-
-      const nextSurface = mountResttySurface({
-        container,
-        fontSize: 14,
-        initialCols: lastKnownDims.cols,
-        initialRows: lastKnownDims.rows,
-      });
-      activeSurface = nextSurface;
-      surfaceRef.current = nextSurface;
-      setDims(nextSurface.getDimensions());
-
-      unsubInput = nextSurface.onInput((bytes) => {
-        client?.sendInput(bytes);
-      });
-      unsubResize = nextSurface.onResize((nextDims) => {
-        lastKnownDims = nextDims;
-        setDims(nextDims);
-        client?.sendResize(nextDims.cols, nextDims.rows);
-      });
-    };
-
-    mountFreshSurface();
-
     let telemetryTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingTelemetry: PtyTelemetry | null = null;
 
-    client = new PtyWsClient({
-      protocol,
-      sessionId: activeSessionId,
-      readOnly,
-      onStreamReset: () => {
-        // Recreate a pristine terminal surface before consuming the server's full replay snapshot.
-        mountFreshSurface();
-      },
-      onOutput: (chunk) => {
-        activeSurface?.write(chunk);
-      },
-      onControl: (msg: ControlMessage) => {
-        if (msg.type === "ready") {
-          const currentDims = activeSurface?.fit();
-          if (currentDims) {
-            setDims(currentDims);
-            if (!readOnly) {
-              client?.sendResize(currentDims.cols, currentDims.rows);
-            }
-          }
-          activeSurface?.focus();
-        } else if (msg.type === "peer_count") {
-          setPeers({
-            writers: msg.active_writers,
-            observers: msg.observers,
-          });
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === activeSessionId
-                ? {
-                    ...s,
-                    active_writers: msg.active_writers,
-                    observers: msg.observers,
-                  }
-                : s,
-            ),
-          );
-        } else if (msg.type === "exit") {
-          const detail =
-            msg.code !== undefined && msg.code !== null
-              ? `Process exited with status ${msg.code}`
-              : msg.signal !== undefined && msg.signal !== null
-                ? `Process terminated by signal ${msg.signal}`
-                : "Process exited";
-          setControlNotice(detail);
-          void refreshWorkspaceLists();
-        } else if (msg.type === "resync_required") {
-          setControlNotice(`Stream resync required: ${msg.reason}`);
-        } else if (msg.type === "secret_violation") {
+    void (async () => {
+      let mountResttySurface: typeof import("./terminal/restty-surface.ts").mountResttySurface;
+      try {
+        const mod = await import("./terminal/restty-surface.ts");
+        mountResttySurface = mod.mountResttySurface;
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setWsState("closed");
           setControlNotice(
-            `Blocked unauthorized secret egress to ${msg.host} (${msg.action})`,
+            err instanceof Error
+              ? err.message
+              : "Failed to load terminal renderer",
           );
-        } else if (msg.type === "error") {
-          setControlNotice(`${msg.code}: ${msg.message}`);
         }
-      },
-      onStateChange: (state, detail) => {
-        setWsState(state);
-        setWsDetail(detail ?? null);
-      },
-      onTelemetry: (next) => {
-        pendingTelemetry = next;
-        if (telemetryTimer === null) {
-          telemetryTimer = setTimeout(() => {
-            telemetryTimer = null;
-            if (pendingTelemetry) {
-              setTelemetry(pendingTelemetry);
-              pendingTelemetry = null;
-            }
-          }, 60);
-        }
-      },
-    });
-    ptyClientRef.current = client;
+        return;
+      }
 
-    client.connect();
+      if (cancelled) return;
+
+      const mountFreshSurface = () => {
+        unsubInput?.();
+        unsubResize?.();
+        unsubInput = null;
+        unsubResize = null;
+        activeSurface?.dispose();
+        activeSurface = null;
+        container.replaceChildren();
+
+        const nextSurface = mountResttySurface({
+          container,
+          fontSize: 14,
+          initialCols: lastKnownDims.cols,
+          initialRows: lastKnownDims.rows,
+        });
+        activeSurface = nextSurface;
+        surfaceRef.current = nextSurface;
+        setDims(nextSurface.getDimensions());
+
+        unsubInput = nextSurface.onInput((bytes) => {
+          client?.sendInput(bytes);
+        });
+        unsubResize = nextSurface.onResize((nextDims) => {
+          lastKnownDims = nextDims;
+          setDims(nextDims);
+          client?.sendResize(nextDims.cols, nextDims.rows);
+        });
+      };
+
+      mountFreshSurface();
+
+      client = new PtyWsClient({
+        protocol,
+        sessionId: activeSessionId,
+        readOnly,
+        onStreamReset: () => {
+          if (cancelled) return;
+          // Recreate a pristine terminal surface before consuming the server's full replay snapshot.
+          mountFreshSurface();
+        },
+        onOutput: (chunk) => {
+          activeSurface?.write(chunk);
+        },
+        onControl: (msg: ControlMessage) => {
+          if (cancelled) return;
+          if (msg.type === "ready") {
+            const currentDims = activeSurface?.fit();
+            if (currentDims) {
+              setDims(currentDims);
+              if (!readOnly) {
+                client?.sendResize(currentDims.cols, currentDims.rows);
+              }
+            }
+            activeSurface?.focus();
+          } else if (msg.type === "peer_count") {
+            setPeers({
+              writers: msg.active_writers,
+              observers: msg.observers,
+            });
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === activeSessionId
+                  ? {
+                      ...s,
+                      active_writers: msg.active_writers,
+                      observers: msg.observers,
+                    }
+                  : s,
+              ),
+            );
+          } else if (msg.type === "exit") {
+            const detail =
+              msg.code !== undefined && msg.code !== null
+                ? `Process exited with status ${msg.code}`
+                : msg.signal !== undefined && msg.signal !== null
+                  ? `Process terminated by signal ${msg.signal}`
+                  : "Process exited";
+            setControlNotice(detail);
+            void refreshWorkspaceLists();
+          } else if (msg.type === "resync_required") {
+            setControlNotice(`Stream resync required: ${msg.reason}`);
+          } else if (msg.type === "secret_violation") {
+            setControlNotice(
+              `Blocked unauthorized secret egress to ${msg.host} (${msg.action})`,
+            );
+          } else if (msg.type === "error") {
+            setControlNotice(`${msg.code}: ${msg.message}`);
+          }
+        },
+        onStateChange: (state, detail) => {
+          if (cancelled) return;
+          setWsState(state);
+          setWsDetail(detail ?? null);
+        },
+        onTelemetry: (next) => {
+          if (cancelled) return;
+          pendingTelemetry = next;
+          if (telemetryTimer === null) {
+            telemetryTimer = setTimeout(() => {
+              telemetryTimer = null;
+              if (!cancelled && pendingTelemetry) {
+                setTelemetry(pendingTelemetry);
+                pendingTelemetry = null;
+              }
+            }, 60);
+          }
+        },
+      });
+      ptyClientRef.current = client;
+
+      client.connect();
+    })();
 
     return () => {
+      cancelled = true;
       if (telemetryTimer !== null) {
         clearTimeout(telemetryTimer);
         telemetryTimer = null;

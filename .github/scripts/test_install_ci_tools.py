@@ -60,11 +60,44 @@ class InstallCiToolsTests(unittest.TestCase):
             self.assertTrue(bool(dest.stat().st_mode & stat.S_IXUSR))
 
     def test_pinned_tool_specs_have_valid_sha256_hex(self) -> None:
-        for name, spec in install_ci_tools.TOOLS.items():
-            self.assertEqual(spec.name, name)
+        all_specs = list(install_ci_tools.TOOLS.values()) + list(
+            install_ci_tools.WASM_BINDGEN_TARGETS.values()
+        )
+        for spec in all_specs:
             self.assertEqual(len(spec.sha256), 64)
             int(spec.sha256, 16)
             self.assertTrue(spec.url.startswith("https://github.com/"))
+
+    def test_detect_host_target_and_resolve_wasm_bindgen_multi_arch(self) -> None:
+        self.assertEqual(
+            install_ci_tools.detect_host_target("Darwin", "arm64"),
+            "aarch64-apple-darwin",
+        )
+        self.assertEqual(
+            install_ci_tools.detect_host_target("Darwin", "x86_64"),
+            "x86_64-apple-darwin",
+        )
+        self.assertEqual(
+            install_ci_tools.detect_host_target("Linux", "x86_64"),
+            "x86_64-unknown-linux-musl",
+        )
+        self.assertEqual(
+            install_ci_tools.detect_host_target("Linux", "aarch64"),
+            "aarch64-unknown-linux-musl",
+        )
+
+        for target in (
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+        ):
+            spec = install_ci_tools.resolve_tool_spec("wasm-bindgen", target=target)
+            self.assertIn(target, spec.url)
+            self.assertEqual(spec.version, install_ci_tools.WASM_BINDGEN_VERSION)
+
+        with self.assertRaises(ValueError):
+            install_ci_tools.resolve_tool_spec("wasm-bindgen", target="unknown-target")
 
 
 if __name__ == "__main__":

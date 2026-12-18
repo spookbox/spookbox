@@ -17,6 +17,8 @@ bun run build
 cargo build --release -p spookbox-cli --locked
 ```
 
+> `bun run build` automatically downloads, SHA-256 verifies, and caches pinned `wasm-bindgen 0.2.130` under `target/.tools/` (on macOS `arm64`/`x86_64` and Linux `x86_64`/`arm64`) if not already installed on `PATH`.
+
 For cloud-only lean builds (no `libkrun` / local hypervisor dependency):
 
 ```sh

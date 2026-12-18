@@ -15,6 +15,7 @@ tasks:
       - "/crates/spookbox-protocol/Cargo.toml"
       - "/crates/spookbox-protocol/src/**/*"
       - "/scripts/build_protocol_wasm.py"
+      - "/.github/scripts/install_ci_tools.py"
     outputs:
       - "/apps/web/src/generated/protocol/spookbox_protocol.js"
       - "/apps/web/src/generated/protocol/spookbox_protocol.d.ts"

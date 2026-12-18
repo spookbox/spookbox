@@ -28,11 +28,7 @@ RUN --mount=type=secret,id=extra_ca \
         CA_FILE="/tmp/build-ca.crt"; \
     fi; \
     export SSL_CERT_FILE="${CA_FILE}" CARGO_HTTP_CAINFO="${CA_FILE}"; \
-    if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
-        python3 .github/scripts/install_ci_tools.py --dest /usr/local/bin wasm-bindgen; \
-    else \
-        cargo install --locked wasm-bindgen-cli --version 0.2.130 --root /usr/local; \
-    fi; \
+    python3 .github/scripts/install_ci_tools.py --dest /usr/local/bin wasm-bindgen; \
     rm -f /tmp/build-ca.crt
 
 COPY Cargo.toml Cargo.lock ./
@@ -111,6 +107,8 @@ RUN --mount=type=secret,id=extra_ca \
         CA_FILE="/tmp/build-ca.crt"; \
     fi; \
     export SSL_CERT_FILE="${CA_FILE}" CARGO_HTTP_CAINFO="${CA_FILE}"; \
+    GCC_LIB_DIR="$(dirname "$(gcc -print-libgcc-file-name)")"; \
+    export RUSTFLAGS="-L native=${GCC_LIB_DIR} -l static=gcc_eh -C link-arg=-Wl,--as-needed"; \
     cargo build --release --locked \
         -p spookbox-cli \
         --no-default-features \
@@ -118,10 +116,15 @@ RUN --mount=type=secret,id=extra_ca \
     mkdir -p /out; \
     cp /src/target/release/spookbox /out/spookbox; \
     strip /out/spookbox; \
+    if readelf -d /out/spookbox | grep -q 'libgcc_s'; then \
+        echo "unexpected dynamic libgcc_s dependency in /out/spookbox" >&2; \
+        readelf -d /out/spookbox >&2; \
+        exit 1; \
+    fi; \
     rm -f /tmp/build-ca.crt
 
-# Stage 4: Minimal Wolfi/Chainguard distroless glibc runtime (UID 10001, zero shell/libssl/pkg-manager).
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:a6de5304f0918018c49bb04bc21f39e6ca8495b5dca2db3a4afe2ae85b466763 AS runtime
+# Stage 4: Minimal Google Distroless Debian 13 runtime (UID 10001, zero shell/libssl/libgcc/pkg-manager).
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b AS runtime
 
 LABEL org.opencontainers.image.title="spookbox" \
       org.opencontainers.image.description="Remote-first isolated microVM browser terminal workspace and CLI gateway" \

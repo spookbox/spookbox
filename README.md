@@ -62,7 +62,7 @@ For SecNumCloud / bare-metal Linux `/dev/kvm` deployments, see [`deploy/secnumcl
 ## Prerequisites
 
 - **Rust `1.100.0`** (pinned via `rust-toolchain.toml` with `rustfmt`, `clippy`, and `wasm32-unknown-unknown`)
-- **`wasm-bindgen` `0.2.130`** (exact match with `Cargo.lock`), **`cargo-deny` `0.22.3`**, and **`osv-scanner` `2.7.1`**
+- **`wasm-bindgen` `0.2.130`** (auto-downloaded, SHA-256 verified, and cached under `target/.tools/` on first `bun run build` on macOS arm64/x86_64 and Linux x86_64/arm64 when not already on `PATH`), **`cargo-deny` `0.22.3`**, and **`osv-scanner` `2.7.1`**
 - **Bun `1.4.5`** (documented exception to the `pnpm` baseline, matching `gizzi-app/gizzi`, enforcing `[install] minimumReleaseAge = 604800` in `bunfig.toml`)
 - **Python `>= 3.11`** (for `scripts/build_protocol_wasm.py` and `.github/scripts/`)
 - **`pre-commit`** (installed via `uv tool install pre-commit`) and **Go** (used by the official Gitleaks pre-commit hook)

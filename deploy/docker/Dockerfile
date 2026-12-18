@@ -121,7 +121,7 @@ RUN --mount=type=secret,id=extra_ca \
     rm -f /tmp/build-ca.crt
 
 # Stage 4: Minimal Wolfi/Chainguard distroless glibc runtime (UID 10001, zero shell/libssl/pkg-manager).
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:a6de5304f0918018c49bb04bc21f39e6ca8495b5dca2db3a4afe2ae85b466763 AS runtime
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:1b4cf2ab0f4b5757fa656026cc2aec75a823fd535f22aca7dc55249ffc3ed4d2 AS runtime
 
 LABEL org.opencontainers.image.title="spookbox" \
       org.opencontainers.image.description="Remote-first isolated microVM browser terminal workspace and CLI gateway" \

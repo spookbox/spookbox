@@ -20,7 +20,7 @@ path = "src/main.rs"
 default = ["local", "cloud", "server"]
 local = ["spookbox-core/local", "spookbox-gateway?/local"]
 cloud = ["spookbox-core/cloud", "spookbox-gateway?/cloud"]
-server = ["dep:spookbox-gateway"]
+server = ["dep:spookbox-gateway", "dep:tracing-subscriber"]
 
 [dependencies]
 bytes.workspace = true
@@ -40,6 +40,7 @@ spookbox-protocol.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 url.workspace = true
 zeroize.workspace = true
 

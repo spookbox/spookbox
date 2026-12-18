@@ -14,8 +14,23 @@ use crate::cli::{BackendArg, ServeArgs};
 use crate::error::CliError;
 use crate::{load_template_catalog, open_browser_url};
 
+/// Initializes structured stderr tracing for `spookbox serve` (honoring `RUST_LOG`).
+fn init_serve_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("spookbox_gateway=info,spookbox_core=info,warn")
+    });
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .compact()
+        .try_init();
+}
+
 /// Builds and runs the 12-factor Spookbox HTTP/WS gateway until `SIGINT` / `SIGTERM`.
 pub async fn run_serve(args: ServeArgs) -> Result<(), CliError> {
+    init_serve_tracing();
+
     let listen_addr: SocketAddr = args.listen.parse().map_err(|err| {
         CliError::Usage(format!("invalid --listen address '{}': {err}", args.listen))
     })?;

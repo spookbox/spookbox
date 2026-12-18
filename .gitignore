@@ -31,6 +31,7 @@ dist/
 coverage/
 .moon/cache/
 apps/web/src/generated/
+apps/web/public/fonts/
 apps/web/public/wasm/
 __pycache__/
 *.pyc

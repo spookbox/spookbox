@@ -104,9 +104,11 @@ async fn serve_pty_socket(socket: WebSocket, attachment: ClientAttachment) {
     });
 
     let mut writer_handle = writer_task;
+    let mut writer_finished = false;
     loop {
         tokio::select! {
             _ = &mut writer_handle => {
+                writer_finished = true;
                 break;
             }
             maybe_msg = ws_rx.next() => {
@@ -175,7 +177,21 @@ async fn serve_pty_socket(socket: WebSocket, attachment: ClientAttachment) {
     }
 
     drop(inline_tx);
-    writer_handle.abort();
+    if writer_finished {
+        // Complete RFC 6455 closing handshake (bounded) so unread client frames in the
+        // kernel buffer (for example an initial Resize sent on Ready) do not cause a
+        // TCP RST before the peer reads the terminal ControlMessage::Exit and Close frames.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    } else {
+        writer_handle.abort();
+    }
     ctrl.detach().await;
 }
 

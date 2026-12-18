@@ -1,0 +1,24 @@
+# Time-bounded OSV-Scanner exceptions for upstream-unfixed Wolfi glibc-2.44 advisories
+# in cgr.dev/chainguard/glibc-dynamic (required because microsandbox-utils 0.8.4 does not yet
+# compile against musl libc::ioctl). All 4 advisories have no upstream fix available and zero
+# reachable surface in Spookbox's pure-Rust, shell-less, non-root UID 10001 container.
+
+[[IgnoredVulns]]
+id = "CGA-6m32-3xmq-q2fw"
+effectiveUntil = 2027-01-15
+reason = "Upstream glibc-2.44 CVE-2026-145112 (no fix available): C regcomp/regexec. Unaffected: Spookbox is pure Rust and never invokes libc regcomp/regexec. Revisit on glibc-dynamic update or musl support in microsandbox-utils. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "CGA-7rj9-2mvj-cr44"
+effectiveUntil = 2027-01-15
+reason = "Upstream glibc-2.44 CVE-2026-146838 (no fix available): CP1255 charset MB_CUR_MAX. Unaffected: Spookbox operates strictly on UTF-8 / C.UTF-8 and never loads CP1255 locales. Revisit on glibc-dynamic update or musl support. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "CGA-h49h-6w36-8c5v"
+effectiveUntil = 2027-01-15
+reason = "Upstream glibc-2.44 CVE-2026-136270 (no fix available): OUTPUT_CHARSET in AT_SECURE/setuid binaries. Unaffected: distroless runtime contains zero setuid binaries and zero shells, and runs as UID 10001 with --cap-drop=ALL and no-new-privileges:true. Owner: @kaaloo."
+
+[[IgnoredVulns]]
+id = "CGA-w692-fvpv-j2jv"
+effectiveUntil = 2027-01-15
+reason = "Upstream glibc-2.44 CVE-2026-146837 (no fix available): libc catopen LANG handling. Unaffected: Spookbox is pure Rust and never calls libc catopen. Revisit on glibc-dynamic update or musl support in microsandbox-utils. Owner: @kaaloo."

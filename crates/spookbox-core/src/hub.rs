@@ -257,6 +257,14 @@ fn schedule_drain_if_needed(
     });
 }
 
+struct PendingPtyLaunch {
+    command: Vec<String>,
+    env: BTreeMap<String, String>,
+    cols: u16,
+    rows: u16,
+    expected_baseline_digest: String,
+}
+
 struct SessionState {
     id: String,
     name: String,
@@ -272,6 +280,7 @@ struct SessionState {
     terminal_message: Option<ControlMessage>,
     last_dims: (u16, u16),
     pty_control: Option<Arc<dyn PtyControl>>,
+    pending_pty: Option<PendingPtyLaunch>,
     replay: Box<dyn TerminalReplay>,
     osc52_filter: Osc52Filter,
     clients: BTreeMap<Uuid, AttachedClient>,
@@ -669,6 +678,19 @@ impl SessionHub {
         owner_id: &str,
         req: CreateSessionRequest,
     ) -> Result<SessionSummary, CoreError> {
+        self.create_session_with_ephemeral_secrets(owner_id, req, BTreeMap::new())
+            .await
+    }
+
+    /// Creates a detached sandbox session owned by `owner_id`, overlaying request-scoped
+    /// zeroized `ephemeral_secrets` (such as CLI `--secret NAME`) strictly for sandbox
+    /// creation and dropping/scrubbing them immediately afterward.
+    pub async fn create_session_with_ephemeral_secrets(
+        &self,
+        owner_id: &str,
+        req: CreateSessionRequest,
+        ephemeral_secrets: BTreeMap<String, crate::secrets::SecretValue>,
+    ) -> Result<SessionSummary, CoreError> {
         let mut launch = {
             let catalog = self.templates.read().await;
             catalog.resolve_launch_spec(&req)?
@@ -703,8 +725,14 @@ impl SessionHub {
             }
         }
 
-        let resolved_secrets =
-            resolve_secret_mappings(self.secrets.as_ref(), owner_id, &launch.secrets).await?;
+        let resolved_secrets = {
+            let overlay = crate::secrets::OverlaySecretStore::new(
+                owner_id,
+                ephemeral_secrets,
+                self.secrets.as_ref(),
+            );
+            resolve_secret_mappings(&overlay, owner_id, &launch.secrets).await?
+        };
 
         let session_id = format!("sbx-{}", Uuid::now_v7().simple());
         let name = req.name.clone().unwrap_or_else(|| session_id.clone());
@@ -735,23 +763,46 @@ impl SessionHub {
             return Err(err);
         }
 
-        let spawned = match self
-            .backend
-            .spawn_pty(
-                &sandbox_id,
-                &launch.command,
-                &launch.workdir,
-                &launch.env,
-                launch.cols,
-                launch.rows,
-            )
-            .await
+        let (status, spawned_opt, pending_pty) = if let WorkspaceSource::SealedArchive {
+            ref baseline_digest,
+        } = launch.workspace
         {
-            Ok(pty) => pty,
-            Err(err) => {
-                let _ = self.backend.remove_sandbox(&sandbox_id).await;
-                return Err(err);
-            }
+            (
+                SessionStatus::Starting,
+                None,
+                Some(PendingPtyLaunch {
+                    command: launch.command,
+                    env: launch.env,
+                    cols: launch.cols,
+                    rows: launch.rows,
+                    expected_baseline_digest: baseline_digest.clone(),
+                }),
+            )
+        } else {
+            let spawned = match self
+                .backend
+                .spawn_pty(
+                    &sandbox_id,
+                    &launch.command,
+                    &launch.workdir,
+                    &launch.env,
+                    launch.cols,
+                    launch.rows,
+                )
+                .await
+            {
+                Ok(pty) => pty,
+                Err(err) => {
+                    let _ = self.backend.remove_sandbox(&sandbox_id).await;
+                    return Err(err);
+                }
+            };
+            (SessionStatus::Running, Some(spawned), None)
+        };
+
+        let (pty_control, pty_events) = match spawned_opt {
+            Some(spawned) => (Some(spawned.control), Some(spawned.events)),
+            None => (None, None),
         };
 
         let state = Arc::new(Mutex::new(SessionState {
@@ -763,12 +814,13 @@ impl SessionHub {
             template_id: launch.template_id,
             image: launch.image,
             net_mode: launch.egress.mode,
-            status: SessionStatus::Running,
+            status,
             created_at: Timestamp::now().to_string(),
             exit_code: None,
             terminal_message: None,
             last_dims: (launch.cols, launch.rows),
-            pty_control: Some(spawned.control),
+            pty_control,
+            pending_pty,
             replay: Box::new(RingBufferReplay::new(self.config.replay_capacity_bytes)),
             osc52_filter: Osc52Filter::new(),
             clients: BTreeMap::new(),
@@ -788,12 +840,14 @@ impl SessionHub {
             guard.insert(session_id.clone(), state.clone());
         }
 
-        spawn_pty_fanout_task(
-            state,
-            spawned.events,
-            self.config.client_max_pending_bytes,
-            self.audit.clone(),
-        );
+        if let Some(events) = pty_events {
+            spawn_pty_fanout_task(
+                state,
+                events,
+                self.config.client_max_pending_bytes,
+                self.audit.clone(),
+            );
+        }
 
         let mut meta = BTreeMap::new();
         meta.insert("backend".to_owned(), self.backend.kind().to_owned());
@@ -918,6 +972,10 @@ impl SessionHub {
     /// Rejects path traversal, symlinks, denied secret paths, and decompression-limit violations
     /// BEFORE forwarding bytes to the sandbox backend, and serializes guest replacement plus
     /// baseline recording per session via `workspace_lock` so concurrent uploads never interleave.
+    ///
+    /// For sessions created with [`WorkspaceSource::SealedArchive`], verifies the uploaded archive's
+    /// digest matches the declared baseline and spawns the deferred guest PTY command ONLY AFTER
+    /// guest workspace extraction succeeds.
     pub async fn upload_workspace(
         &self,
         owner_id: &str,
@@ -928,22 +986,6 @@ impl SessionHub {
         let handle = self.get_authorized_handle(owner_id, session_id).await?;
         let unpacked = unpack_sealed_archive(&archive_zst, limits)?;
         let sanitized_archive = pack_in_memory_archive(&unpacked, limits)?;
-
-        let workspace_lock = {
-            let guard = handle.lock().await;
-            guard.workspace_lock.clone()
-        };
-        let _ws_guard = workspace_lock.lock().await;
-
-        // Re-verify session membership under `workspace_lock` before touching the guest.
-        let handle = self.get_authorized_handle(owner_id, session_id).await?;
-        let (sandbox_id, workdir) = {
-            let guard = handle.lock().await;
-            (guard.sandbox_id.clone(), guard.workdir.clone())
-        };
-        self.backend
-            .upload_workspace_archive(&sandbox_id, &workdir, Bytes::from(sanitized_archive))
-            .await?;
 
         let mut entries = BTreeMap::new();
         let mut baseline_contents = BTreeMap::new();
@@ -960,6 +1002,31 @@ impl SessionHub {
             baseline_contents.insert(path, file.bytes);
         }
         let manifest = WorkspaceManifest::from_entries(entries);
+
+        let workspace_lock = {
+            let guard = handle.lock().await;
+            guard.workspace_lock.clone()
+        };
+        let _ws_guard = workspace_lock.lock().await;
+
+        // Re-verify session membership under `workspace_lock` before touching the guest.
+        let handle = self.get_authorized_handle(owner_id, session_id).await?;
+        let (sandbox_id, workdir) = {
+            let guard = handle.lock().await;
+            if let Some(pending) = &guard.pending_pty
+                && pending.expected_baseline_digest != manifest.baseline_digest
+            {
+                return Err(CoreError::WorkspaceSecurity(
+                    "uploaded sealed archive baseline_digest does not match session declaration"
+                        .to_owned(),
+                ));
+            }
+            (guard.sandbox_id.clone(), guard.workdir.clone())
+        };
+        self.backend
+            .upload_workspace_archive(&sandbox_id, &workdir, Bytes::from(sanitized_archive))
+            .await?;
+
         self.commit_workspace_baseline_locked(
             &handle,
             owner_id,
@@ -968,6 +1035,62 @@ impl SessionHub {
             baseline_contents,
         )
         .await;
+
+        let deferred_launch = {
+            let mut guard = handle.lock().await;
+            if guard.status == SessionStatus::Starting {
+                guard.pending_pty.take()
+            } else {
+                None
+            }
+        };
+
+        if let Some(pending) = deferred_launch {
+            match self
+                .backend
+                .spawn_pty(
+                    &sandbox_id,
+                    &pending.command,
+                    &workdir,
+                    &pending.env,
+                    pending.cols,
+                    pending.rows,
+                )
+                .await
+            {
+                Ok(spawned) => {
+                    let still_active = {
+                        let sessions = self.sessions.read().await;
+                        sessions.contains_key(session_id)
+                    };
+                    let mut should_start_fanout = false;
+                    {
+                        let mut guard = handle.lock().await;
+                        if still_active && guard.status == SessionStatus::Starting {
+                            guard.status = SessionStatus::Running;
+                            guard.pty_control = Some(spawned.control);
+                            should_start_fanout = true;
+                        }
+                    }
+                    if should_start_fanout {
+                        spawn_pty_fanout_task(
+                            handle,
+                            spawned.events,
+                            self.config.client_max_pending_bytes,
+                            self.audit.clone(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let mut guard = handle.lock().await;
+                    if guard.status == SessionStatus::Starting {
+                        guard.status = SessionStatus::Failed;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
         Ok(manifest)
     }
 
@@ -1154,6 +1277,7 @@ impl SessionHub {
             let mut guard = handle.lock().await;
             guard.status = SessionStatus::Stopped;
             guard.pty_control = None;
+            guard.pending_pty = None;
         }
         self.audit.log(
             AuditEventKind::SessionStopped,
@@ -1182,6 +1306,7 @@ impl SessionHub {
             let mut guard = handle.lock().await;
             guard.status = SessionStatus::Stopped;
             guard.pty_control = None;
+            guard.pending_pty = None;
             guard.clients.clear();
         }
         {

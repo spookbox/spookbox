@@ -46,6 +46,19 @@ class InstallCiToolsTests(unittest.TestCase):
                     archive_path, "/nonexistent", tmp_path / "bin" / "missing"
                 )
 
+    def test_install_raw_binary_sets_executable_bit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "downloaded-bin"
+            payload = b"#!/bin/sh\necho raw\n"
+            src.write_bytes(payload)
+
+            dest = tmp_path / "bin" / "rawtool"
+            installed = install_ci_tools.install_raw_binary(src, dest)
+            self.assertEqual(installed, dest)
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertTrue(bool(dest.stat().st_mode & stat.S_IXUSR))
+
     def test_pinned_tool_specs_have_valid_sha256_hex(self) -> None:
         for name, spec in install_ci_tools.TOOLS.items():
             self.assertEqual(spec.name, name)

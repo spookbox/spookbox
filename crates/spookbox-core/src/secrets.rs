@@ -210,6 +210,67 @@ impl SecretStore for EnvAndEphemeralSecretStore {
     }
 }
 
+/// Request-scoped secret overlay combining caller-supplied ephemeral secrets
+/// (for example CLI `--secret NAME`) with a fallback [`SecretStore`].
+///
+/// The overlay applies strictly to `owner_id`, never writes to disk or shared
+/// state, and automatically zeroizes all secret bytes when dropped.
+pub struct OverlaySecretStore<'a> {
+    owner_id: &'a str,
+    ephemeral: BTreeMap<String, SecretValue>,
+    fallback: &'a dyn SecretStore,
+}
+
+impl<'a> OverlaySecretStore<'a> {
+    /// Creates a request-scoped secret overlay for `owner_id`.
+    #[must_use]
+    pub fn new(
+        owner_id: &'a str,
+        ephemeral: BTreeMap<String, SecretValue>,
+        fallback: &'a dyn SecretStore,
+    ) -> Self {
+        Self {
+            owner_id,
+            ephemeral,
+            fallback,
+        }
+    }
+}
+
+#[async_trait]
+impl SecretStore for OverlaySecretStore<'_> {
+    async fn get(&self, owner_id: &str, name: &str) -> Result<Option<SecretValue>, CoreError> {
+        if owner_id == self.owner_id {
+            if let Some(val) = self.ephemeral.get(name) {
+                return Ok(Some(val.clone()));
+            }
+            if let Some((_, val)) = self
+                .ephemeral
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                return Ok(Some(val.clone()));
+            }
+        }
+        self.fallback.get(owner_id, name).await
+    }
+
+    async fn put_ephemeral(
+        &self,
+        _owner_id: &str,
+        _name: &str,
+        _value: SecretValue,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Forbidden(
+            "request-scoped secret overlay is read-only".to_owned(),
+        ))
+    }
+
+    async fn clear_ephemeral(&self, _owner_id: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
 /// Resolves declarative [`SecretMappingSpec`] entries against a [`SecretStore`]
 /// without leaking any raw values in error messages.
 pub async fn resolve_secret_mappings(

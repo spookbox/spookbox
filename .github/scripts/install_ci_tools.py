@@ -22,7 +22,7 @@ class ToolSpec:
     version: str
     url: str
     sha256: str
-    member_suffix: str
+    member_suffix: str | None
 
 
 TOOLS: dict[str, ToolSpec] = {
@@ -32,6 +32,13 @@ TOOLS: dict[str, ToolSpec] = {
         url="https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz",
         sha256="f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c",
         member_suffix="/cargo-deny",
+    ),
+    "osv-scanner": ToolSpec(
+        name="osv-scanner",
+        version="2.7.1",
+        url="https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64",
+        sha256="fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8",
+        member_suffix=None,
     ),
     "wasm-bindgen": ToolSpec(
         name="wasm-bindgen",
@@ -57,6 +64,15 @@ def verify_sha256(path: Path, expected: str) -> None:
         raise ValueError(
             f"SHA-256 mismatch for {path.name}: expected {expected}, got {actual}"
         )
+
+
+def install_raw_binary(src: Path, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    dest.chmod(
+        dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+    )
+    return dest
 
 
 def extract_binary(archive_path: Path, member_suffix: str, dest: Path) -> Path:
@@ -88,10 +104,12 @@ def extract_binary(archive_path: Path, member_suffix: str, dest: Path) -> Path:
 
 def install_tool(spec: ToolSpec, dest_dir: Path) -> Path:
     with tempfile.TemporaryDirectory(prefix=f"spookbox-{spec.name}-") as tmp:
-        archive_path = Path(tmp) / f"{spec.name}-{spec.version}.tar.gz"
-        urllib.request.urlretrieve(spec.url, archive_path)
-        verify_sha256(archive_path, spec.sha256)
-        return extract_binary(archive_path, spec.member_suffix, dest_dir / spec.name)
+        download_path = Path(tmp) / f"{spec.name}-{spec.version}"
+        urllib.request.urlretrieve(spec.url, download_path)
+        verify_sha256(download_path, spec.sha256)
+        if spec.member_suffix is None:
+            return install_raw_binary(download_path, dest_dir / spec.name)
+        return extract_binary(download_path, spec.member_suffix, dest_dir / spec.name)
 
 
 def main(argv: list[str] | None = None) -> int:

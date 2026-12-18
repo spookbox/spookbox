@@ -132,15 +132,79 @@ pub async fn list_sessions_handler(
     Ok(Json(state.hub.list_sessions(&ctx.principal.id).await))
 }
 
+/// Zeroized incoming secret wrapper scrubbed automatically on drop (`[RUST R23, R27]`).
+#[derive(serde::Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct IncomingSecret(String);
+
+impl std::fmt::Debug for IncomingSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IncomingSecret([REDACTED])")
+    }
+}
+
+/// Request envelope for `POST /api/v1/sessions` supporting optional request-scoped
+/// ephemeral CLI secrets alongside standard [`CreateSessionRequest`] fields.
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateSessionApiPayload {
+    /// Standard session creation specification.
+    #[serde(flatten)]
+    pub request: CreateSessionRequest,
+    /// Optional request-scoped memory-only secrets forwarded by `spookbox up --secret NAME`.
+    /// Scrubbed immediately after `create_sandbox` returns; never stored or logged.
+    #[serde(default)]
+    pub ephemeral_secrets: BTreeMap<String, IncomingSecret>,
+}
+
 /// `POST /api/v1/sessions` — creates a detached sandbox session (scratch or Git clone).
 pub async fn create_session_handler(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(req): Json<CreateSessionRequest>,
+    Json(payload): Json<CreateSessionApiPayload>,
 ) -> Result<(StatusCode, Json<SessionSummary>), GatewayError> {
     let ctx = authenticate_http(&state, &Method::POST, &headers).await?;
-    req.validate().map_err(spookbox_core::CoreError::Protocol)?;
-    let summary = state.hub.create_session(&ctx.principal.id, req).await?;
+    payload
+        .request
+        .validate()
+        .map_err(spookbox_core::CoreError::Protocol)?;
+
+    const MAX_EPHEMERAL_SECRETS: usize = 32;
+    const MAX_EPHEMERAL_SECRET_BYTES: usize = 64 * 1024;
+    if payload.ephemeral_secrets.len() > MAX_EPHEMERAL_SECRETS {
+        return Err(GatewayError::BadRequest(format!(
+            "at most {MAX_EPHEMERAL_SECRETS} ephemeral secrets may be supplied per session"
+        )));
+    }
+
+    let mut secrets = BTreeMap::new();
+    for (name, mut secret) in payload.ephemeral_secrets {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(GatewayError::BadRequest(
+                "ephemeral secret names must be 1..=64 ASCII alphanumeric, '_', or '-' characters"
+                    .to_owned(),
+            ));
+        }
+        if secret.0.is_empty() || secret.0.len() > MAX_EPHEMERAL_SECRET_BYTES {
+            return Err(GatewayError::BadRequest(format!(
+                "ephemeral secret '{trimmed}' must be 1..={MAX_EPHEMERAL_SECRET_BYTES} bytes"
+            )));
+        }
+        secrets.insert(
+            trimmed.to_owned(),
+            spookbox_core::SecretValue::new(std::mem::take(&mut secret.0)),
+        );
+    }
+
+    let summary = state
+        .hub
+        .create_session_with_ephemeral_secrets(&ctx.principal.id, payload.request, secrets)
+        .await?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 

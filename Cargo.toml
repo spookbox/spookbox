@@ -24,14 +24,16 @@ repository = "https://github.com/spookbox/spookbox"
 
 [workspace.dependencies]
 spookbox-protocol = { path = "crates/spookbox-protocol" }
-spookbox-core = { path = "crates/spookbox-core" }
-spookbox-gateway = { path = "crates/spookbox-gateway" }
+spookbox-core = { path = "crates/spookbox-core", default-features = false }
+spookbox-gateway = { path = "crates/spookbox-gateway", default-features = false }
 # Exact pin matching wasm-bindgen-cli 0.2.130 in CI and local builds.
 wasm-bindgen = "=0.2.130"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bytes = "1"
 cap-std = "4"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.29"
 futures-util = "0.3"
 globset = "0.4"
 hex = "0.4"
@@ -43,7 +45,10 @@ libc = "0.2"
 # Disable default `download-binaries` so Cargo never fetches host binaries during build.rs.
 microsandbox = { version = "0.8.4", default-features = false, features = ["net"] }
 rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+rustix = { version = "1", default-features = false, features = ["event", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "3"
@@ -54,7 +59,7 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 toml = "1"
 tower = { version = "0.5", features = ["util"] }
 url = "2"

@@ -1,0 +1,38 @@
+# Pure-data declarative template for OpenAI Codex CLI inside a BYO agent image.
+# Forward the credential without argv exposure via:
+#   spookbox up . --template codex --secret OPENAI_API_KEY
+
+id = "codex"
+name = "Codex CLI"
+description = "BYO Node/agent sandbox running Codex CLI with host-scoped OpenAI API credentials."
+image = "spookbox-agent-node:local"
+command = ["codex"]
+workdir = "/workspace"
+net_mode = "allowlist"
+allowed_hosts = [
+  "api.openai.com",
+  "github.com",
+  "api.github.com",
+]
+cpus = 2
+memory_mib = 2048
+
+[env]
+TERM = "xterm-256color"
+LANG = "C.UTF-8"
+
+[[secrets]]
+name = "openai_api_key"
+env_var = "OPENAI_API_KEY"
+allowed_hosts = ["api.openai.com"]
+header_fields = ["authorization"]
+required = true
+violation_action = "block_and_log"
+
+[[secrets]]
+name = "github_token"
+env_var = "GITHUB_TOKEN"
+allowed_hosts = ["github.com", "api.github.com"]
+header_fields = ["authorization"]
+required = false
+violation_action = "block_and_log"

@@ -1,0 +1,55 @@
+# Pure-data declarative template for Pi coding agent inside a BYO agent image.
+# Build the reference image with `images/agent-node.Containerfile` or pass `--image <ref>`.
+
+id = "pi"
+name = "Pi Agent"
+description = "BYO Node/agent sandbox running Pi with proxy-substituted multi-provider credentials."
+image = "spookbox-agent-node:local"
+command = ["pi"]
+workdir = "/workspace"
+net_mode = "allowlist"
+allowed_hosts = [
+  "api.anthropic.com",
+  "api.openai.com",
+  "generativelanguage.googleapis.com",
+  "github.com",
+  "api.github.com",
+]
+cpus = 2
+memory_mib = 2048
+
+[env]
+TERM = "xterm-256color"
+LANG = "C.UTF-8"
+
+[[secrets]]
+name = "anthropic_api_key"
+env_var = "ANTHROPIC_API_KEY"
+allowed_hosts = ["api.anthropic.com"]
+header_fields = ["x-api-key", "authorization"]
+required = false
+violation_action = "block_and_log"
+
+[[secrets]]
+name = "openai_api_key"
+env_var = "OPENAI_API_KEY"
+allowed_hosts = ["api.openai.com"]
+header_fields = ["authorization"]
+required = false
+violation_action = "block_and_log"
+
+[[secrets]]
+name = "gemini_api_key"
+env_var = "GEMINI_API_KEY"
+allowed_hosts = ["generativelanguage.googleapis.com"]
+header_fields = ["x-goog-api-key", "authorization"]
+required = false
+violation_action = "block_and_log"
+
+[[secrets]]
+name = "github_token"
+env_var = "GITHUB_TOKEN"
+allowed_hosts = ["github.com", "api.github.com"]
+header_fields = ["authorization"]
+required = false
+violation_action = "block_and_log"

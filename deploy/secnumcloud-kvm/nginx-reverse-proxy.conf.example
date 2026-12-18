@@ -1,0 +1,67 @@
+# Reference ANSSI-hardened Nginx TLS reverse proxy for Spookbox on SecNumCloud KVM.
+# Replace spookbox.example.invalid, certificate paths, and the upstream auth mechanism
+# (e.g., oauth2-proxy auth_request or mutual TLS client certificates) before deployment.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name spookbox.example.invalid;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name spookbox.example.invalid;
+
+    # TLS 1.2 / 1.3 only, ANSSI-recommended AEAD cipher suites, no session tickets.
+    ssl_certificate     /etc/ssl/spookbox/fullchain.pem;
+    ssl_certificate_key /etc/ssl/spookbox/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256;
+    ssl_prefer_server_ciphers on;
+    ssl_session_timeout 10m;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_tickets off;
+
+    # HSTS (Spookbox gateway sets CSP, X-Frame-Options, Referrer-Policy, nosniff).
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+
+    # Sealed workspace tar.zst upload ceiling (matches gateway DEFAULT_MAX_WORKSPACE_UPLOAD_BYTES).
+    client_max_body_size 100m;
+
+    # Example mutual-TLS authentication hook (replace with oauth2-proxy auth_request if using OIDC):
+    # ssl_client_certificate /etc/ssl/spookbox/client-ca.pem;
+    # ssl_verify_client on;
+    # set $spookbox_authenticated_user $ssl_client_s_dn_cn;
+
+    # IMPORTANT: Never forward client-supplied X-Forwarded-User headers!
+    # Always overwrite X-Forwarded-User strictly from your verified authentication layer.
+    set $spookbox_authenticated_user "";
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+
+        # Preserve canonical Host and Origin for strict gateway allowlist validation.
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+
+        # Overwrite identity header unconditionally so clients cannot spoof it.
+        proxy_set_header X-Forwarded-User $spookbox_authenticated_user;
+
+        # WebSocket binary PTY upgrade and low-latency streaming.
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}

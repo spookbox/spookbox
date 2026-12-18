@@ -38,7 +38,8 @@ pub use network::{
 };
 pub use replay::{DEFAULT_REPLAY_CAPACITY_BYTES, ReplaySnapshot, RingBufferReplay, TerminalReplay};
 pub use secrets::{
-    EnvAndEphemeralSecretStore, ResolvedSecret, SecretStore, SecretValue, resolve_secret_mappings,
+    EnvAndEphemeralSecretStore, OverlaySecretStore, ResolvedSecret, SecretStore, SecretValue,
+    resolve_secret_mappings,
 };
 pub use templates::{
     MAX_TEMPLATE_FILE_BYTES, ResolvedLaunchSpec, TemplateCatalog, parse_template_toml,

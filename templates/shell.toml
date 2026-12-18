@@ -1,0 +1,30 @@
+# Pure-data declarative template for a minimal isolated shell sandbox.
+# Build the sync-capable BYO image (includes tar + zstd + git) with:
+#   docker build -f images/shell.Containerfile -t spookbox-shell:local .
+# or override per session with `--image <ref>`.
+
+id = "shell"
+name = "Minimal Shell"
+description = "Isolated BYO shell sandbox with tar+zstd workspace sync and default-deny egress."
+image = "spookbox-shell:local"
+command = ["/bin/bash", "-l"]
+workdir = "/workspace"
+net_mode = "allowlist"
+allowed_hosts = [
+  "github.com",
+  "api.github.com",
+]
+cpus = 2
+memory_mib = 1024
+
+[env]
+TERM = "xterm-256color"
+LANG = "C.UTF-8"
+
+[[secrets]]
+name = "github_token"
+env_var = "GITHUB_TOKEN"
+allowed_hosts = ["github.com", "api.github.com"]
+header_fields = ["authorization"]
+required = false
+violation_action = "block_and_log"

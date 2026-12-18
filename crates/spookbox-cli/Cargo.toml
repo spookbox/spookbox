@@ -8,14 +8,46 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+name = "spookbox_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "spookbox"
 path = "src/main.rs"
 
+[features]
+default = ["local", "cloud", "server"]
+local = ["spookbox-core/local", "spookbox-gateway?/local"]
+cloud = ["spookbox-core/cloud", "spookbox-gateway?/cloud"]
+server = ["dep:spookbox-gateway"]
+
 [dependencies]
+bytes.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 spookbox-core.workspace = true
-spookbox-gateway.workspace = true
+spookbox-gateway = { workspace = true, optional = true }
 spookbox-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

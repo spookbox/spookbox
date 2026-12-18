@@ -7,6 +7,7 @@ node_modules/
 apps/web/node_modules/
 apps/web/dist/
 apps/web/src/generated/
+apps/web/public/fonts/
 apps/web/public/wasm/spookbox-protocol.wasm
 private/
 .env

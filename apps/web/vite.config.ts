@@ -180,13 +180,25 @@ function spookboxStaticAssetsPlugin(): Plugin {
     configDir,
     "public/wasm/spookbox-protocol.wasm",
   );
+  const publicDir = path.resolve(configDir, "public");
   let outDir = path.resolve(configDir, "dist");
+
+  const stagePublicFonts = () => {
+    for (const font of fonts) {
+      const staged = path.join(publicDir, font.outRel);
+      mkdirSync(path.dirname(staged), { recursive: true });
+      copyFileSync(font.source, staged);
+    }
+  };
 
   return {
     name: "spookbox-static-assets",
     enforce: "pre",
     configResolved(config) {
       outDir = path.resolve(config.root, config.build.outDir);
+    },
+    buildStart() {
+      stagePublicFonts();
     },
     transform(code, id) {
       const cleanId = id.split("?")[0]?.replaceAll("\\", "/") ?? "";
@@ -256,8 +268,22 @@ function spookboxStaticAssetsPlugin(): Plugin {
 
       for (const font of fonts) {
         const target = path.join(outDir, font.outRel);
-        mkdirSync(path.dirname(target), { recursive: true });
-        copyFileSync(font.source, target);
+        if (!existsSync(target)) {
+          mkdirSync(path.dirname(target), { recursive: true });
+          copyFileSync(font.source, target);
+        }
+      }
+
+      const assetsDir = path.join(outDir, "assets");
+      if (existsSync(assetsDir)) {
+        const unexpectedWasms = readdirSync(assetsDir).filter((name) =>
+          name.endsWith(".wasm"),
+        );
+        if (unexpectedWasms.length > 0) {
+          throw new Error(
+            `unexpected duplicate WASM assets emitted under dist/assets/: ${unexpectedWasms.join(", ")}`,
+          );
+        }
       }
     },
   };
@@ -271,5 +297,21 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     assetsInlineLimit: 0,
+    // restty is dynamically imported into its own lazy chunk and embeds
+    // HarfBuzz/Unicode glyph tables (~1.35 MB raw / ~325 KB gzip), while the
+    // initial entry + React vendor chunks stay small (~215 KB raw combined).
+    chunkSizeWarningLimit: 1600,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "react-vendor",
+              test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
   },
 });

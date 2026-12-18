@@ -832,7 +832,7 @@ async fn cli_attach_binary_exits_promptly_on_guest_exit_with_idle_open_stdin() -
         .env("SPOOKBOX_AUTH_TOKEN", TEST_BEARER)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
 
     // Keep child stdin open and completely idle (never written to and never closed)
@@ -874,7 +874,8 @@ async fn cli_attach_binary_exits_promptly_on_guest_exit_with_idle_open_stdin() -
     assert_eq!(
         output.status.code(),
         Some(7),
-        "expected spookbox attach to propagate guest exit code 7"
+        "expected spookbox attach to propagate guest exit code 7 (stderr: {})",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("bye"),

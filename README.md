@@ -8,8 +8,8 @@ Remote-first browser terminal workspace and single-binary Rust CLI (`spookbox`) 
 
 ```bash
 bun install --frozen-lockfile
+# Builds protocol WASM -> apps/web/dist -> ./target/release/spookbox via Moon
 bun run build
-cargo build --release -p spookbox-cli --locked
 
 # Start the 12-factor gateway on loopback (prints a single-use browser #token= URL)
 export SPOOKBOX_AUTH_TOKEN="$(openssl rand -hex 32)"

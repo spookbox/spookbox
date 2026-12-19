@@ -14,14 +14,14 @@ This runbook records exact end-to-end verification commands for environments tha
 ```sh
 bun install --frozen-lockfile
 bun run build
-cargo build --release -p spookbox-cli --locked
 ```
 
-> `bun run build` automatically downloads, SHA-256 verifies, and caches pinned `wasm-bindgen 0.2.130` under `target/.tools/` (on macOS `arm64`/`x86_64` and Linux `x86_64`/`arm64`) if not already installed on `PATH`.
+> `bun run build` runs `moon run :build` in dependency order (`spookbox-protocol-wasm:build` → `web:build` → `spookbox-cli:build`), producing `./target/release/spookbox` with embedded web assets. On first run it automatically downloads, SHA-256 verifies, and caches pinned `wasm-bindgen 0.2.130` under `target/.tools/` (on macOS `arm64`/`x86_64` and Linux `x86_64`/`arm64`) if not already installed on `PATH`.
 
 For cloud-only lean builds (no `libkrun` / local hypervisor dependency):
 
 ```sh
+bunx moon run web:build
 cargo build --release -p spookbox-cli --no-default-features --features cloud,server --locked
 ```
 

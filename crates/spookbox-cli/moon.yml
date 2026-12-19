@@ -1,0 +1,32 @@
+$schema: "https://moonrepo.dev/schemas/project.json"
+
+id: "spookbox-cli"
+language: "rust"
+layer: "application"
+
+dependsOn:
+  - "web"
+
+tasks:
+  build:
+    description: "Build the release spookbox binary with embedded web assets"
+    command: "cargo build --release -p spookbox-cli --locked"
+    deps:
+      - "web:build"
+    inputs:
+      - "Cargo.toml"
+      - "src/**/*"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/crates/spookbox-protocol/Cargo.toml"
+      - "/crates/spookbox-protocol/src/**/*"
+      - "/crates/spookbox-core/Cargo.toml"
+      - "/crates/spookbox-core/src/**/*"
+      - "/crates/spookbox-gateway/Cargo.toml"
+      - "/crates/spookbox-gateway/build.rs"
+      - "/crates/spookbox-gateway/src/**/*"
+      - "/apps/web/dist/**/*"
+    options:
+      # Let Cargo's incremental target/ cache manage native Rust artifacts.
+      cache: false
+      runFromWorkspaceRoot: true

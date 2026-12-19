@@ -2,13 +2,15 @@ $schema: "https://moonrepo.dev/schemas/project.json"
 
 id: "web"
 language: "typescript"
-layer: "application"
+# Built dist/ bundle is embedded into spookbox-gateway and spookbox-cli.
+layer: "library"
 
 dependsOn:
   - "spookbox-protocol-wasm"
 
 tasks:
   typecheck:
+    description: "Typecheck the web UI with TypeScript"
     command: "bun run typecheck"
     deps:
       - "spookbox-protocol-wasm:build"
@@ -19,6 +21,7 @@ tasks:
       - "tsconfig.json"
       - "/tsconfig.base.json"
   test:
+    description: "Run web UI and protocol WASM unit tests"
     command: "bun run test"
     deps:
       - "spookbox-protocol-wasm:build"
@@ -26,6 +29,7 @@ tasks:
       - "src/**/*"
       - "public/wasm/spookbox-protocol.wasm"
   build:
+    description: "Build the ANSSI-CSP Vite + React + restty browser workspace"
     command: "bun run build"
     deps:
       - "spookbox-protocol-wasm:build"

@@ -6,6 +6,7 @@ layer: "library"
 
 tasks:
   build:
+    description: "Compile spookbox-protocol-wasm and generate TypeScript/WASM bindings"
     command: "python3 ../../scripts/build_protocol_wasm.py"
     inputs:
       - "Cargo.toml"

@@ -22,10 +22,10 @@
     "cve:check": "cve-lite . --fail-on high"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
-    "@moonrepo/cli": "2.6.9",
-    "@types/bun": "1.4.5",
-    "cve-lite-cli": "1.47.0",
-    "typescript": "7.0.2"
+    "@biomejs/biome": "2.6.11",
+    "@moonrepo/cli": "2.6.10",
+    "@types/bun": "1.5.0",
+    "cve-lite-cli": "1.49.0",
+    "typescript": "7.1.2"
   }
 }

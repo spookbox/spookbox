@@ -6,7 +6,7 @@
 #   --build-arg SPOOKBOX_FEATURES=local,cloud,server
 
 # Stage 1: Build spookbox-protocol.wasm and TypeScript bindings via pinned wasm-bindgen.
-FROM docker.io/library/rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS wasm-builder
+FROM docker.io/library/rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS wasm-builder
 
 ARG TARGETARCH
 WORKDIR /src
@@ -51,7 +51,7 @@ RUN --mount=type=secret,id=extra_ca \
     rm -f /tmp/build-ca.crt
 
 # Stage 2: Build the ANSSI-CSP Vite + React + restty browser workspace.
-FROM docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS web-builder
+FROM docker.io/oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d AS web-builder
 
 WORKDIR /src
 
@@ -78,7 +78,7 @@ RUN --mount=type=secret,id=extra_ca \
 
 # Stage 3: Build the single `spookbox` Rust binary with embedded web assets.
 # Uses glibc (bookworm) because upstream `microsandbox-utils 0.8.4` targets glibc `ioctl`.
-FROM docker.io/library/rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS rust-builder
+FROM docker.io/library/rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS rust-builder
 
 ARG SPOOKBOX_FEATURES=cloud,server
 WORKDIR /src
